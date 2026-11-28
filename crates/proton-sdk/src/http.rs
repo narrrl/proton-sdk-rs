@@ -374,10 +374,13 @@ impl ApiHttpClient {
         timer.attr("method", "POST");
         timer.attr("endpoint", endpoint(path));
         let rejected_token = self.tokens().access_token.clone();
-        let response = self
-            .send_multipart_with_token(path, &metadata, binary_parts, &rejected_token)
-            .await?;
-        let response = if response.status == StatusCode::UNAUTHORIZED && self.refresh_tokens {
+        let (response, sends) = counting_sends(async {
+            let response = self
+                .send_multipart_with_token(path, &metadata, binary_parts, &rejected_token)
+                .await?;
+            if response.status != StatusCode::UNAUTHORIZED || !self.refresh_tokens {
+                return Ok(response);
+            }
             let bytes = &response.bytes;
             if let Ok(envelope) = serde_json::from_slice::<ApiResponse>(bytes)
                 && matches!(
@@ -389,10 +392,11 @@ impl ApiHttpClient {
             }
             let token = self.refresh_access_token(&rejected_token).await?;
             self.send_multipart_with_token(path, &metadata, binary_parts, &token)
-                .await?
-        } else {
-            response
-        };
+                .await
+        })
+        .await;
+        timer.attr("attempts", sends);
+        let response = response?;
         timer.attr("status", response.status.as_u16());
         let parsed = parse_buffered(response)?;
         timer.success();
@@ -438,17 +442,21 @@ impl ApiHttpClient {
 
         let access_token = self.tokens().access_token.clone();
 
+        let (response, sends) = counting_sends(async {
+            let response = self
+                .send_with_token(method.clone(), path, body, replay, &access_token)
+                .await?;
+            if response.status == StatusCode::UNAUTHORIZED && self.refresh_tokens {
+                self.handle_unauthorized(method, path, body, replay, response, access_token)
+                    .await
+            } else {
+                Ok(response)
+            }
+        })
+        .await;
+        timer.attr("attempts", sends);
         // An early `?` here records the op as a failure (OpTimer defaults to it).
-        let response = self
-            .send_with_token(method.clone(), path, body, replay, &access_token)
-            .await?;
-
-        let response = if response.status == StatusCode::UNAUTHORIZED && self.refresh_tokens {
-            self.handle_unauthorized(method, path, body, replay, response, access_token)
-                .await?
-        } else {
-            response
-        };
+        let response = response?;
 
         timer.attr("status", response.status.as_u16());
         let parsed = parse_buffered(response)?;
@@ -705,19 +713,23 @@ pub async fn get_unauthenticated_observed<T: DeserializeOwned>(
     let base_url = ensure_trailing_slash(&config.base_url);
     let url = format!("{}{}", base_url, path.trim_start_matches('/'));
 
-    let response = send_retrying(&config.retry_policy, Replay::Safe, || {
-        let mut request = http
-            .get(&url)
-            .header(APP_VERSION_HEADER, &config.app_version)
-            .header(reqwest::header::ACCEPT, API_CONTENT_TYPE);
-        if !config.user_agent.is_empty() {
-            request = request.header(reqwest::header::USER_AGENT, &config.user_agent);
-        }
-        request
-    })
-    .await?;
+    let (response, sends) =
+        counting_sends(send_retrying(&config.retry_policy, Replay::Safe, || {
+            let mut request = http
+                .get(&url)
+                .header(APP_VERSION_HEADER, &config.app_version)
+                .header(reqwest::header::ACCEPT, API_CONTENT_TYPE);
+            if !config.user_agent.is_empty() {
+                request = request.header(reqwest::header::USER_AGENT, &config.user_agent);
+            }
+            request
+        }))
+        .await;
+    if let Some(timer) = timer.as_mut() {
+        timer.attr("attempts", sends);
+    }
 
-    observe_reply(timer.as_mut(), response)
+    observe_reply(timer.as_mut(), response?)
 }
 
 /// Record `response`'s status on `timer`, and its success once it parses.
@@ -784,23 +796,28 @@ pub async fn post_unauthenticated_observed<B: Serialize, T: DeserializeOwned>(
     let base_url = ensure_trailing_slash(&config.base_url);
     let url = format!("{}{}", base_url, path.trim_start_matches('/'));
 
-    let response = send_retrying(&config.retry_policy, Replay::Unsafe, || {
-        let mut request = http
-            .post(&url)
-            .header(APP_VERSION_HEADER, &config.app_version)
-            .header(reqwest::header::ACCEPT, API_CONTENT_TYPE)
-            .json(body);
-        if !config.user_agent.is_empty() {
-            request = request.header(reqwest::header::USER_AGENT, &config.user_agent);
-        }
-        if let Some(hv) = verification {
-            request = request
-                .header(HV_TOKEN_HEADER, &hv.token)
-                .header(HV_TOKEN_TYPE_HEADER, &hv.method);
-        }
-        request
-    })
-    .await?;
+    let (response, sends) =
+        counting_sends(send_retrying(&config.retry_policy, Replay::Unsafe, || {
+            let mut request = http
+                .post(&url)
+                .header(APP_VERSION_HEADER, &config.app_version)
+                .header(reqwest::header::ACCEPT, API_CONTENT_TYPE)
+                .json(body);
+            if !config.user_agent.is_empty() {
+                request = request.header(reqwest::header::USER_AGENT, &config.user_agent);
+            }
+            if let Some(hv) = verification {
+                request = request
+                    .header(HV_TOKEN_HEADER, &hv.token)
+                    .header(HV_TOKEN_TYPE_HEADER, &hv.method);
+            }
+            request
+        }))
+        .await;
+    if let Some(timer) = timer.as_mut() {
+        timer.attr("attempts", sends);
+    }
+    let response = response?;
 
     observe_reply(timer.as_mut(), response)
 }
@@ -919,6 +936,30 @@ impl Buffered {
     }
 }
 
+tokio::task_local! {
+    /// The sends of the logical call being counted ([`counting_sends`]).
+    static SENDS: std::cell::Cell<u32>;
+}
+
+/// Count one send of a request towards the call around it, if any.
+fn note_send() {
+    let _ = SENDS.try_with(|sends| sends.set(sends.get() + 1));
+}
+
+/// Run `call` and count the requests [`send_retrying`] sent for it: the
+/// first send, its retries, and the replay after a token refresh. The
+/// refresh itself is its own request and is not counted. Reported as the
+/// `attempts` attribute of the call's `http_request` event, beside the one
+/// event per call.
+async fn counting_sends<F: std::future::Future>(call: F) -> (F::Output, u32) {
+    SENDS
+        .scope(std::cell::Cell::new(0), async {
+            let output = call.await;
+            (output, SENDS.with(std::cell::Cell::get))
+        })
+        .await
+}
+
 /// Send a request and read its body, transparently retrying retryable failures
 /// per `policy`.
 ///
@@ -941,6 +982,7 @@ where
 {
     let mut attempt: u32 = 0;
     loop {
+        note_send();
         let retry = match build().send().await {
             Ok(response) => {
                 note_server_time(&response);
@@ -1629,6 +1671,84 @@ mod tests {
 
     /// A 5xx from `auth/v4/refresh` may come after Proton rotated the tokens;
     /// a retry would spend the old refresh token a second time.
+    #[tokio::test]
+    async fn a_replayed_request_is_one_event_with_its_attempts_beside_it() {
+        use crate::telemetry::Outcome;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Every send, in order, as the server saw it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sends = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let unauthorized = Arc::new(AtomicUsize::new(0));
+        let seen = sends.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (seen, unauthorized) = (seen.clone(), unauthorized.clone());
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap();
+                    let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let line = request.lines().next().unwrap_or_default().to_owned();
+                    seen.lock().unwrap().push(line);
+                    let (status, body) = if request.contains("auth/v4/refresh") {
+                        ("200 OK", refresh_body("200 OK"))
+                    } else if unauthorized.fetch_add(1, Ordering::SeqCst) == 0 {
+                        ("401 Unauthorized", r#"{"Code":401}"#)
+                    } else {
+                        ("200 OK", r#"{"Code":1000}"#)
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(body.as_bytes()).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+        let client = refresh_client(addr, RetryPolicy::disabled());
+        let capture = Arc::new(Capture(std::sync::Mutex::new(Vec::new())));
+        client.set_telemetry(capture.clone());
+
+        let _: ApiResponse = client.get("drive/volumes").await.unwrap();
+        server.abort();
+
+        let sends = sends.lock().unwrap().clone();
+        assert_eq!(sends.len(), 3, "request, refresh, replay: {sends:?}");
+        assert!(sends[1].contains("auth/v4/refresh"), "{sends:?}");
+        let events = capture.0.lock().unwrap();
+        let http: Vec<_> = events
+            .iter()
+            .filter(|e| e.operation == "http_request")
+            .collect();
+        // One logical call, whatever it took on the wire. A counter built on
+        // these events counts calls, not sends.
+        assert_eq!(http.len(), 1, "{events:?}");
+        assert_eq!(http[0].outcome, Outcome::Success);
+        assert!(
+            http[0]
+                .attributes
+                .iter()
+                .any(|(k, v)| *k == "endpoint" && v == "drive/volumes"),
+            "{:?}",
+            http[0].attributes
+        );
+        // The sends are counted beside it: the request and its replay. The
+        // refresh between them is a request of its own.
+        assert!(
+            http[0]
+                .attributes
+                .iter()
+                .any(|(k, v)| *k == "attempts" && v == "2"),
+            "{:?}",
+            http[0].attributes
+        );
+    }
+
     #[tokio::test]
     async fn a_refresh_is_not_repeated_after_the_server_answered() {
         use std::sync::atomic::Ordering;

@@ -7,6 +7,18 @@ commits a change ports are recorded in [UPSTREAM_SYNC.md](UPSTREAM_SYNC.md).
 
 This file starts after 0.9.2; earlier changes are in the git history.
 
+## [Unreleased]
+
+### Added
+
+- **An API call's `http_request` event says how many times it was sent.**
+  Its new `attempts` attribute counts the first send, each retry the
+  `RetryPolicy` made, and the replay after a token refresh. The refresh
+  request itself is not counted. There is still one event per logical call,
+  so a counter can report calls and sends separately. This covers
+  session API calls, multipart posts and the `*_observed` session-less
+  helpers. Block storage transfers do not carry the attribute yet.
+
 ## [0.12.9] — 2026-11-28
 
 ### Added
