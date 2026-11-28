@@ -7,6 +7,17 @@ commits a change ports are recorded in [UPSTREAM_SYNC.md](UPSTREAM_SYNC.md).
 
 This file starts after 0.9.2; earlier changes are in the git history.
 
+## [Unreleased]
+
+### Changed
+
+- **A block download no longer waits on HTTP/2 flow control.** Every client
+  now lets a server send 8 MiB of one response, and 32 MiB across a
+  connection, before it has been read. hyper's defaults of 2 MiB and 5 MiB made
+  a single 4 MiB block stop twice for a round trip, which capped one download
+  near 9 MiB/s at 150 ms whatever the link could do. This is what limits a
+  video player that reads one block at a time.
+
 ## [0.12.10] — 2026-11-28
 
 ### Added
