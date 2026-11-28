@@ -33,6 +33,17 @@ const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long opening a new connection may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How much of one HTTP/2 response the server may send before this side has
+/// read it, and how much of all of a connection's responses together.
+///
+/// hyper's defaults are 2 MiB and 5 MiB. A Drive block is up to 4 MiB, so with
+/// those a single block download stopped twice to wait a round trip for the
+/// window to open again; at 150 ms that capped one download near 9 MiB/s
+/// whatever the link could do, and a few blocks at once shared 5 MiB. These fit
+/// a whole block, and several in flight. They bound buffering only when the
+/// reader is slower than the network, which for blocks it is not.
+const STREAM_WINDOW: u32 = 8 * 1024 * 1024;
+const CONNECTION_WINDOW: u32 = 32 * 1024 * 1024;
 
 /// The HTTP client every request goes through.
 ///
@@ -54,6 +65,8 @@ fn client_builder(config: &ProtonClientConfiguration) -> reqwest::ClientBuilder 
         .http2_keep_alive_interval(KEEP_ALIVE_INTERVAL)
         .http2_keep_alive_timeout(KEEP_ALIVE_TIMEOUT)
         .http2_keep_alive_while_idle(true)
+        .http2_initial_stream_window_size(STREAM_WINDOW)
+        .http2_initial_connection_window_size(CONNECTION_WINDOW)
         .gzip(true)
 }
 
