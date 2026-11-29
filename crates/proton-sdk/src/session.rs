@@ -182,13 +182,14 @@ impl ProtonApiSession {
             .decode(init.server_ephemeral.trim())
             .map_err(|e| ProtonError::invalid_operation(format!("decode server ephemeral: {e}")))?;
 
-        let proofs = crypto::generate_proofs(
+        let proofs = crypto::generate_proofs_trusting(
             init.version,
             password,
             &salt,
             &init.modulus,
             &server_ephemeral,
             crypto::DEFAULT_BIT_LENGTH,
+            &config.trusted_modulus_keys,
         )?;
 
         let auth: AuthenticationResponse = http::post_unauthenticated_verified(

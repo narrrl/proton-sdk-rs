@@ -8,8 +8,8 @@
 //!
 //! All wire integers are little-endian, fixed to `bit_length / 8` bytes (256 for
 //! the 2048-bit group). The modulus is delivered as a PGP cleartext-signed
-//! message; we verify the signature against Proton's embedded SRP modulus key
-//! before trusting it.
+//! message; we verify the signature against Proton's embedded SRP modulus key,
+//! or a key the caller trusts in addition, before trusting it.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -67,8 +67,20 @@ pub fn generate_verifier(
     signed_modulus: &str,
     bit_length: usize,
 ) -> Result<SrpVerifier, CryptoError> {
+    generate_verifier_trusting(password, signed_modulus, bit_length, &[])
+}
+
+/// As [`generate_verifier`], but a modulus signed by one of
+/// `extra_modulus_keys` (armored public keys) is trusted too, besides one
+/// signed by Proton's key. For a server that signs its own modulus.
+pub fn generate_verifier_trusting(
+    password: &[u8],
+    signed_modulus: &str,
+    bit_length: usize,
+    extra_modulus_keys: &[String],
+) -> Result<SrpVerifier, CryptoError> {
     let byte_len = bit_length / 8;
-    let modulus = verify_and_decode_modulus(signed_modulus)?;
+    let modulus = verify_and_decode_modulus(signed_modulus, extra_modulus_keys)?;
 
     let mut salt = [0u8; 10];
     getrandom::fill(&mut salt).map_err(|e| CryptoError::Decrypt(format!("rng: {e}")))?;
@@ -86,18 +98,39 @@ pub fn generate_verifier(
     })
 }
 
-/// Verify the cleartext-signed modulus against Proton's key and return the raw
-/// (base64-decoded) modulus bytes. Mirrors go-srp `readClearSignedMessage`.
-fn verify_and_decode_modulus(signed_modulus: &str) -> Result<Vec<u8>, CryptoError> {
-    let (verification_key, _) = SignedPublicKey::from_string(MODULUS_PUBKEY)
-        .map_err(|e| CryptoError::Parse(format!("modulus pubkey: {e}")))?;
+/// Verify the cleartext-signed modulus against Proton's key, or one of
+/// `extra_keys`, and return the raw (base64-decoded) modulus bytes. Mirrors
+/// go-srp `readClearSignedMessage`.
+///
+/// An extra key that does not parse is an error, not skipped: it is
+/// configuration, and a typo would otherwise surface as a signature failure.
+fn verify_and_decode_modulus(
+    signed_modulus: &str,
+    extra_keys: &[String],
+) -> Result<Vec<u8>, CryptoError> {
+    let mut keys = Vec::with_capacity(1 + extra_keys.len());
+    for armored in std::iter::once(MODULUS_PUBKEY).chain(extra_keys.iter().map(String::as_str)) {
+        let (key, _) = SignedPublicKey::from_string(armored)
+            .map_err(|e| CryptoError::Parse(format!("modulus pubkey: {e}")))?;
+        keys.push(key);
+    }
 
     let (message, _headers) = CleartextSignedMessage::from_string(signed_modulus)
         .map_err(|e| CryptoError::Parse(format!("signed modulus: {e}")))?;
 
-    message
-        .verify(&verification_key)
-        .map_err(|e| CryptoError::Verification(format!("modulus signature: {e}")))?;
+    let mut failure = None;
+    if !keys.iter().any(|key| match message.verify(key) {
+        Ok(_) => true,
+        Err(e) => {
+            failure.get_or_insert(e);
+            false
+        }
+    }) {
+        let reason = failure.map_or_else(String::new, |e| e.to_string());
+        return Err(CryptoError::Verification(format!(
+            "modulus signature: {reason}"
+        )));
+    }
 
     BASE64
         .decode(message.text().trim())
@@ -248,6 +281,29 @@ pub fn generate_proofs(
     server_ephemeral: &[u8],
     bit_length: usize,
 ) -> Result<SrpProofs, CryptoError> {
+    generate_proofs_trusting(
+        version,
+        password,
+        salt,
+        signed_modulus,
+        server_ephemeral,
+        bit_length,
+        &[],
+    )
+}
+
+/// As [`generate_proofs`], but a modulus signed by one of
+/// `extra_modulus_keys` (armored public keys) is trusted too, besides one
+/// signed by Proton's key. For a server that signs its own modulus.
+pub fn generate_proofs_trusting(
+    version: i32,
+    password: &[u8],
+    salt: &[u8],
+    signed_modulus: &str,
+    server_ephemeral: &[u8],
+    bit_length: usize,
+    extra_modulus_keys: &[String],
+) -> Result<SrpProofs, CryptoError> {
     if version < 3 {
         return Err(CryptoError::Unlock(format!(
             "unsupported SRP auth version {version}"
@@ -255,7 +311,7 @@ pub fn generate_proofs(
     }
 
     let byte_len = bit_length / 8;
-    let modulus = verify_and_decode_modulus(signed_modulus)?;
+    let modulus = verify_and_decode_modulus(signed_modulus, extra_modulus_keys)?;
     let hashed_password = hash_password_v3(password, salt, &modulus)?;
 
     let n = from_le(&modulus);
@@ -342,6 +398,46 @@ fn finish_proofs(
 mod tests {
     use super::*;
 
+    /// A server that signs its own modulus: Proton's key rejects it, the
+    /// server's key, once trusted, accepts it.
+    #[test]
+    fn a_modulus_signed_by_a_trusted_key_verifies() {
+        use crate::crypto::PrivateKey;
+        use crate::crypto::encrypt::generate_node_key;
+
+        let node = generate_node_key().unwrap();
+        let key = PrivateKey::from_armored(&node.locked_armored, &node.passphrase).unwrap();
+        let signed = CleartextSignedMessage::sign(
+            rand_08::thread_rng(),
+            TEST_MODULUS_B64,
+            &key.key().primary_key,
+            &key.password(),
+        )
+        .unwrap()
+        .to_armored_string(None.into())
+        .unwrap();
+        let public = key
+            .signed_public_key()
+            .to_armored_string(None.into())
+            .unwrap();
+
+        assert!(matches!(
+            verify_and_decode_modulus(&signed, &[]),
+            Err(CryptoError::Verification(_))
+        ));
+        assert_eq!(
+            verify_and_decode_modulus(&signed, std::slice::from_ref(&public)).unwrap(),
+            BASE64.decode(TEST_MODULUS_B64).unwrap()
+        );
+        // Proton's modulus still verifies with an extra key trusted.
+        assert!(verify_and_decode_modulus(TEST_MODULUS_CLEARSIGN, &[public]).is_ok());
+        // A trusted key that does not parse is a configuration error.
+        assert!(matches!(
+            verify_and_decode_modulus(TEST_MODULUS_CLEARSIGN, &["not a key".into()]),
+            Err(CryptoError::Parse(_))
+        ));
+    }
+
     // Vectors from ProtonMail/go-srp `srp_test.go`. The modulus is signed by the
     // production modulus key, so it exercises our real verification path.
     const TEST_MODULUS_B64: &str = "W2z5HBi8RvsfYzZTS7qBaUxxPhsfHJFZpu3Kd6s1JafNrCCH9rfvPLrfuqocxWPgWDH2R8neK7PkNvjxto9TStuY5z7jAzWRvFWN9cQhAKkdWgy0JY6ywVn22+HFpF4cYesHrqFIKUPDMSSIlWjBVmEJZ/MusD44ZT29xcPrOqeZvwtCffKtGAIjLYPZIEbZKnDM1Dm3q2K/xS5h+xdhjnndhsrkwm9U9oyA2wxzSXFL+pdfj2fOdRwuR5nW0J2NFrq3kJjkRmpO/Genq1UW+TEknIWAb6VzJJJA244K/H8cnSx2+nSNZO3bbo6Ys228ruV9A8m6DhxmS+bihN3ttQ==";
@@ -357,7 +453,8 @@ mod tests {
 
     #[test]
     fn modulus_signature_verifies_and_decodes() {
-        let decoded = verify_and_decode_modulus(TEST_MODULUS_CLEARSIGN).expect("verify modulus");
+        let decoded =
+            verify_and_decode_modulus(TEST_MODULUS_CLEARSIGN, &[]).expect("verify modulus");
         let expected = BASE64.decode(TEST_MODULUS_B64).unwrap();
         assert_eq!(decoded, expected);
     }
@@ -366,7 +463,7 @@ mod tests {
     fn rejects_tampered_modulus_signature() {
         // Flip a byte deep in the base64 payload so the signature no longer matches.
         let tampered = TEST_MODULUS_CLEARSIGN.replacen("W2z5", "X2z5", 1);
-        assert!(verify_and_decode_modulus(&tampered).is_err());
+        assert!(verify_and_decode_modulus(&tampered, &[]).is_err());
     }
 
     // Full SRP-6a round trip: compute the server side in-test (the server holds
@@ -379,7 +476,7 @@ mod tests {
         let bit_length = DEFAULT_BIT_LENGTH;
         let byte_len = bit_length / 8;
 
-        let modulus = verify_and_decode_modulus(TEST_MODULUS_CLEARSIGN).unwrap();
+        let modulus = verify_and_decode_modulus(TEST_MODULUS_CLEARSIGN, &[]).unwrap();
         let salt = BASE64.decode(TEST_SALT_B64).unwrap();
         let hashed = hash_password_v3(TEST_PASSWORD, &salt, &modulus).unwrap();
 
@@ -448,7 +545,7 @@ mod tests {
     fn generate_proofs_runs_end_to_end() {
         // Exercises the full RNG path against the real (valid, safe-prime) modulus.
         let salt = BASE64.decode(TEST_SALT_B64).unwrap();
-        let modulus = verify_and_decode_modulus(TEST_MODULUS_CLEARSIGN).unwrap();
+        let modulus = verify_and_decode_modulus(TEST_MODULUS_CLEARSIGN, &[]).unwrap();
         // Build a server ephemeral that passes checkParams (1 < B < N-1).
         let n = from_le(&modulus);
         let x = from_le(&hash_password_v3(TEST_PASSWORD, &salt, &modulus).unwrap());

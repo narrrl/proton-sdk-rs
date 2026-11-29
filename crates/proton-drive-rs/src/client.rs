@@ -24,7 +24,7 @@ use proton_sdk::crypto::{
     VerificationStatus, accept_invitation, build_standard_share_material,
     build_volume_creation_material, decrypt_armored_with_keys, decrypt_armored_with_password,
     derive_key_passphrase, encrypt_external_invitation, encrypt_invitation, generate_node_hash_key,
-    generate_node_key, generate_node_key_aead, generate_verifier, verify_detached,
+    generate_node_key, generate_node_key_aead, generate_verifier_trusting, verify_detached,
     verify_detached_with_context,
 };
 use proton_sdk::error::{ProtonApiError, ProtonError, Result};
@@ -4516,16 +4516,18 @@ impl ProtonDriveClient {
         // run on the blocking pool.
         let key_salt = generate_key_salt();
         let signed_modulus = modulus.modulus;
+        let trusted_keys = self.http.config().trusted_modulus_keys.clone();
         let (share_passphrase_key_packet, armored_password, verifier) =
             tokio::task::spawn_blocking(move || {
                 let salted_passphrase = derive_key_passphrase(full_password.as_bytes(), &key_salt)?;
                 let key_packet =
                     base64_encode(share_session_key.encrypt_with_password(&salted_passphrase)?);
                 let armored_password = address_key.encrypt(full_password.as_bytes())?;
-                let verifier = generate_verifier(
+                let verifier = generate_verifier_trusting(
                     full_password.as_bytes(),
                     &signed_modulus,
                     DEFAULT_BIT_LENGTH,
+                    &trusted_keys,
                 )?;
                 Ok::<_, ProtonError>((key_packet, armored_password, verifier))
             })

@@ -16,6 +16,18 @@ This file starts after 0.9.2; earlier changes are in the git history.
   photos volume (`POST photos/volumes`) when it has none, as C#
   `GetOrCreatePhotosFolderAsync` does, so an account used only through the
   SDK gets one. `get_photos_root` stays read-only.
+- **A server can sign its own SRP modulus.**
+  `ProtonClientConfiguration::with_trusted_modulus_key` trusts a modulus
+  signed by another key besides Proton's, for sign-in, opening public links
+  and creating them. `crypto::generate_proofs_trusting` and
+  `generate_verifier_trusting` take the extra keys; the existing functions
+  trust Proton's key alone, as before.
+- **Extra root certificates.**
+  `ProtonClientConfiguration::with_extra_root_certificate` trusts the PEM
+  certificates it is given on top of the bundled web PKI roots, for a server
+  behind a private certificate authority. A document with no certificate in
+  it fails the client build.
+- `ApiHttpClient::config` returns the configuration a client was built from.
 - **Public link URLs can point at another host.**
   `ProtonDriveClient::with_public_link_base` sets the origin the client builds
   public link URLs on; it defaults to `DEFAULT_PUBLIC_LINK_BASE`

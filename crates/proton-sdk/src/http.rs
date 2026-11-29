@@ -57,8 +57,11 @@ const CONNECTION_WINDOW: u32 = 32 * 1024 * 1024;
 /// response. The Proton API honours it for the JSON envelope, which is the bulk
 /// of a metadata-heavy walk (link details, listings). Block bodies are already
 /// ciphertext and will not compress; the header costs nothing there.
-fn client_builder(config: &ProtonClientConfiguration) -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
+///
+/// Extra root certificates from the configuration are trusted on top of the
+/// bundled web PKI roots; one that does not parse is an error here.
+fn client_builder(config: &ProtonClientConfiguration) -> Result<reqwest::ClientBuilder> {
+    let mut builder = reqwest::Client::builder()
         .timeout(config.request_timeout)
         .connect_timeout(CONNECT_TIMEOUT.min(config.request_timeout))
         .tcp_keepalive(KEEP_ALIVE_INTERVAL)
@@ -67,7 +70,21 @@ fn client_builder(config: &ProtonClientConfiguration) -> reqwest::ClientBuilder 
         .http2_keep_alive_while_idle(true)
         .http2_initial_stream_window_size(STREAM_WINDOW)
         .http2_initial_connection_window_size(CONNECTION_WINDOW)
-        .gzip(true)
+        .gzip(true);
+    for pem in &config.extra_root_certificates {
+        let certificates = reqwest::Certificate::from_pem_bundle(pem)?;
+        // Text without a PEM certificate parses as an empty bundle; trusting
+        // nothing in its place would only surface later as a TLS failure.
+        if certificates.is_empty() {
+            return Err(ProtonError::invalid_operation(
+                "an extra root certificate holds no PEM certificate",
+            ));
+        }
+        for certificate in certificates {
+            builder = builder.add_root_certificate(certificate);
+        }
+    }
+    Ok(builder)
 }
 
 /// The mutable authentication tokens for a session, shared between every
@@ -140,7 +157,7 @@ impl ApiHttpClient {
         session_id: SessionId,
         tokens: Tokens,
     ) -> Result<Self> {
-        let http = client_builder(&config).build()?;
+        let http = client_builder(&config)?.build()?;
 
         let base_url = ensure_trailing_slash(&config.base_url);
 
@@ -158,6 +175,11 @@ impl ApiHttpClient {
             route_prefix: Arc::from(""),
             refresh_tokens: true,
         })
+    }
+
+    /// The configuration this client was built from.
+    pub fn config(&self) -> &ProtonClientConfiguration {
+        &self.inner.config
     }
 
     /// Derive a clone that prepends `route` to every request path, sharing this
@@ -721,7 +743,7 @@ pub async fn get_unauthenticated_observed<T: DeserializeOwned>(
         timer.attr("endpoint", o.endpoint);
         timer
     });
-    let http = client_builder(config).build()?;
+    let http = client_builder(config)?.build()?;
 
     let base_url = ensure_trailing_slash(&config.base_url);
     let url = format!("{}{}", base_url, path.trim_start_matches('/'));
@@ -804,7 +826,7 @@ pub async fn post_unauthenticated_observed<B: Serialize, T: DeserializeOwned>(
         timer.attr("endpoint", o.endpoint);
         timer
     });
-    let http = client_builder(config).build()?;
+    let http = client_builder(config)?.build()?;
 
     let base_url = ensure_trailing_slash(&config.base_url);
     let url = format!("{}{}", base_url, path.trim_start_matches('/'));
@@ -1125,6 +1147,34 @@ mod tests {
         let body = br#"{"Code":5099,"Error":"This version of the app is no longer supported"}"#;
         assert_eq!(raw_code(body), Some(5099));
         assert_eq!(raw_code(b"<html>bad gateway</html>"), None);
+    }
+
+    /// A self-signed P-256 root, valid until 2126, made for this test only.
+    const TEST_ROOT: &str = "-----BEGIN CERTIFICATE-----
+MIIBXjCCAQSgAwIBAgIUbn4vEfSEXtMVVTZXnofw4ENzy0owCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJVGVzdCBSb290MCAXDTI2MTEyOTIyNDM1N1oYDzIxMjYxMTA1
+MjI0MzU3WjAUMRIwEAYDVQQDDAlUZXN0IFJvb3QwWTATBgcqhkjOPQIBBggqhkjO
+PQMBBwNCAAR0AjtRITwd1w+vdtnwzqA5RV65xeqZtD7svFI5JMP80tWNU+h3Zp05
+sSg6Hx/Necg+sVp/AWIkOe1VPoFu8PUVozIwMDAdBgNVHQ4EFgQUieiIg4uDKFMn
+nmhjIJWrtq6qM9IwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNIADBFAiEA
+xtyiw2AKd1SKMQiGrASaJSIYuN/7MvX2GfcFkZgDk7sCICC8AEGCdeJfJdR9KzYS
+cPkUR/oysNh2DMRe+EXPKJkL
+-----END CERTIFICATE-----
+";
+
+    #[test]
+    fn extra_root_certificates_must_hold_a_certificate() {
+        let config = ProtonClientConfiguration::new("external-drive-test@1.0.0-stable");
+        assert!(client_builder(&config).is_ok());
+
+        let trusting = config
+            .clone()
+            .with_extra_root_certificate(TEST_ROOT)
+            .with_extra_root_certificate(format!("{TEST_ROOT}{TEST_ROOT}"));
+        assert!(client_builder(&trusting).unwrap().build().is_ok());
+
+        let garbage = config.with_extra_root_certificate("not a certificate");
+        assert!(client_builder(&garbage).is_err());
     }
 
     #[test]
