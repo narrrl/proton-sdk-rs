@@ -136,6 +136,11 @@ const MAX_CONCURRENT_NODE_BUILDS: usize = 8;
 /// lone transfer still saturates it and a second one is not starved.
 pub(crate) const DEFAULT_MAX_INFLIGHT_BLOCKS: usize = 16;
 
+/// Where Proton serves public links: `{base}/urls/{token}#{password}`. A
+/// self-hosted server serves them elsewhere; see
+/// [`ProtonDriveClient::with_public_link_base`].
+pub const DEFAULT_PUBLIC_LINK_BASE: &str = "https://drive.proton.me";
+
 /// Content blocks uploaded concurrently within a single file.
 ///
 /// Matches the TypeScript SDK's `MAX_UPLOADING_BLOCKS`
@@ -311,6 +316,10 @@ pub struct ProtonDriveClient {
     /// request. This makes stale cache reinsertion impossible without changing
     /// the normal HTTP error path.
     context_share_gate: Arc<RwLock<()>>,
+    /// The origin public links are built on when the API does not name one
+    /// (bookmarks carry only a token). See
+    /// [`with_public_link_base`](ProtonDriveClient::with_public_link_base).
+    public_link_base: Arc<str>,
 }
 
 /// The one-time-per-account setup that [`ProtonDriveClient`] single-flights.
@@ -579,6 +588,7 @@ impl ProtonDriveClient {
             node_loads: Arc::new(SingleFlight::default()),
             parent_key_loads: Arc::new(SingleFlight::default()),
             context_share_gate: Arc::new(RwLock::new(())),
+            public_link_base: Arc::from(DEFAULT_PUBLIC_LINK_BASE),
         }
     }
 
@@ -633,6 +643,7 @@ impl ProtonDriveClient {
             node_loads: Arc::new(SingleFlight::default()),
             parent_key_loads: Arc::new(SingleFlight::default()),
             context_share_gate: Arc::new(RwLock::new(())),
+            public_link_base: Arc::from(DEFAULT_PUBLIC_LINK_BASE),
         }
     }
 
@@ -728,6 +739,22 @@ impl ProtonDriveClient {
     pub fn with_small_file_upload(self, enabled: bool) -> Self {
         self.small_file_upload.store(enabled, Ordering::Relaxed);
         self
+    }
+
+    /// Build public link URLs on `base` (for example `https://drive.example.org`)
+    /// instead of [`DEFAULT_PUBLIC_LINK_BASE`].
+    ///
+    /// Only links whose URL the client rebuilds itself use it: bookmarks, whose
+    /// API answer carries only the token. Links the API answers with a
+    /// `PublicUrl` keep the server's URL. A trailing slash is dropped.
+    pub fn with_public_link_base(mut self, base: impl AsRef<str>) -> Self {
+        self.public_link_base = Arc::from(base.as_ref().trim_end_matches('/'));
+        self
+    }
+
+    /// The URL of the public link `token`, with `password` as its fragment.
+    pub(crate) fn public_link_url(&self, token: &str, password: &str) -> String {
+        format!("{}/urls/{token}#{password}", self.public_link_base)
     }
 
     /// The global in-flight block permits, for [`RevisionReader`], the
@@ -3290,8 +3317,13 @@ impl ProtonDriveClient {
             .original_name_hash(uid, &link, &parent_key, &parent_hash_key)
             .await?;
 
-        let encrypted_name =
-            parent_key.encrypt_and_sign(&signing_key, new_name.as_bytes(), true, false)?;
+        let encrypted_name = reencrypt_name(
+            &parent_key,
+            &link.name,
+            &parent_key,
+            &signing_key,
+            new_name.as_bytes(),
+        )?;
         let name_hash = hex::encode(hmac_sha256(&parent_hash_key, new_name.as_bytes()));
         let media_type = new_media_type.map(str::to_owned);
 
@@ -3813,7 +3845,13 @@ impl ProtonDriveClient {
         };
 
         let name = target_name.map_or(current_name.as_slice(), str::as_bytes);
-        let encrypted_name = dest_parent_key.encrypt_and_sign(signing_key, name, true, false)?;
+        let encrypted_name = reencrypt_name(
+            &source_parent_key,
+            &link.name,
+            dest_parent_key,
+            signing_key,
+            name,
+        )?;
         let name_hash = hex::encode(hmac_sha256(dest_hash_key, name));
 
         Ok(MoveParts {
@@ -4013,8 +4051,13 @@ impl ProtonDriveClient {
     }
 
     /// Page `v2/sharedwithme` in the order the API returns, recording each item's
-    /// membership share on the way through. Returns the uids; the share index is
-    /// left in the cache for [`shared_with_me_shares`](Self::shared_with_me_shares).
+    /// membership share on the way through. Returns the Drive items' uids; the
+    /// share index is left in the cache for
+    /// [`shared_with_me_shares`](Self::shared_with_me_shares).
+    ///
+    /// The index covers albums and photos too, although they are not Drive
+    /// items: the Photos client needs their membership share to open them, and a
+    /// key lookup never lists anything, so indexing them changes no listing.
     ///
     /// Order is the API's and is preserved: it is what a front-end lists, and a
     /// set's iteration order would reshuffle the page on every refresh.
@@ -4030,10 +4073,10 @@ impl ProtonDriveClient {
             };
             let page: SharedWithMeResponse = self.http.get(&path).await?;
 
-            for item in drive_items(&page) {
-                shares.insert(item.uid.clone(), item.share_id.clone());
-                items.push(item);
+            for item in shared_items(&page) {
+                shares.insert(item.uid, item.share_id);
             }
+            items.extend(drive_items(&page));
 
             anchor = page.anchor_id.filter(|id| !id.is_empty());
             if !page.more || anchor.is_none() {
@@ -4816,10 +4859,7 @@ impl ProtonDriveClient {
             // whole string.
             let password = String::from_utf8_lossy(&bytes).into_owned();
             let (url_password, custom_password) = split_link_password(&password);
-            let url = format!(
-                "https://drive.proton.me/urls/{}#{url_password}",
-                dto.token.token
-            );
+            let url = self.public_link_url(&dto.token.token, url_password);
             let custom_password = custom_password.map(str::to_owned);
             let node_name = decrypt_bookmark_name(password, &dto.token).await;
 
@@ -6406,6 +6446,37 @@ impl ProtonDriveClient {
         }
 
         self.root_share_key().await
+    }
+
+    /// The share key that unlocks a parentless link reached through the photos
+    /// endpoints: the Photos share for our own photos root, or the membership
+    /// share for an album or photo another user shares with us (it is
+    /// parentless on *their* volume). Anything else falls back to the Photos
+    /// share, as before shared albums were resolved.
+    async fn photos_root_share_key(
+        &self,
+        volume_id: &VolumeId,
+        root_id: &LinkId,
+    ) -> Result<PrivateKey> {
+        let has_photos = self.ensure_photos().await?;
+        let own_root = has_photos
+            && self
+                .cache
+                .lock()
+                .await
+                .photos_root
+                .as_ref()
+                .is_some_and(|uid| &uid.link_id == root_id && &uid.volume_id == volume_id);
+        if own_root {
+            return self.photos_share_key().await;
+        }
+
+        let root_uid = NodeUid::new(volume_id.clone(), root_id.clone());
+        if let Some(key) = self.shared_with_me_share_key(&root_uid).await? {
+            return Ok(key);
+        }
+
+        self.photos_share_key().await
     }
 
     /// The membership share key for a node shared with us, or `None` when the
@@ -8127,7 +8198,13 @@ impl ProtonDriveClient {
         // for a root) and decrypt downward toward `link`'s parent.
         let mut key = match base_key {
             Some(key) => key,
-            None if for_photos => self.photos_share_key().await?,
+            None if for_photos => {
+                // Usually the photos root, but an album another user shares
+                // with us is parentless on *their* photos volume and wrapped
+                // to the membership share we were granted.
+                let root_id = ancestry.last().map_or(&link.id, |a| &a.id);
+                self.photos_root_share_key(volume_id, root_id).await?
+            }
             None => {
                 // The topmost ancestor (or `link` itself when it is parentless)
                 // is a volume root. Usually that's My Files, but device roots
@@ -9665,6 +9742,29 @@ struct PhotoTargetPayload {
     related: Vec<PhotoTargetPayload>,
 }
 
+/// Encrypt and sign `name` to `recipient` under the session key of the node's
+/// current name, which `current_key` opens.
+///
+/// A share keeps the name's session key as its `NameKeyPacket`, so a member
+/// opens the shared node's name with that packet and the name's data packet.
+/// A rename or move that minted a fresh session key would leave the packet
+/// pointing at the old key and break the name for every member ("Modification
+/// Detection Code error"). The TypeScript SDK reuses the session key the same
+/// way. Should the current name not yield its session key, a fresh one is
+/// used, as before this reuse.
+fn reencrypt_name(
+    current_key: &PrivateKey,
+    current_name: &str,
+    recipient: &PrivateKey,
+    signer: &PrivateKey,
+    name: &[u8],
+) -> Result<String> {
+    match current_key.recover_message_session_key(current_name) {
+        Ok(session_key) => Ok(session_key.encrypt_and_sign_text_to(recipient, signer, name)?),
+        Err(_) => Ok(recipient.encrypt_and_sign(signer, name, true, false)?),
+    }
+}
+
 /// The Drive-owned items of one `v2/sharedwithme` page, in the order the API
 /// returned them.
 ///
@@ -9674,12 +9774,24 @@ struct PhotoTargetPayload {
 /// Order is preserved: it is what a front-end lists, and reshuffling it would
 /// move rows around on every refresh.
 fn drive_items(page: &SharedWithMeResponse) -> Vec<SharedWithMeItem> {
+    items_of(page, ShareTargetType::is_drive_item)
+}
+
+/// Every item of one `v2/sharedwithme` page that a client opens through its
+/// membership share: the Drive items and the albums and photos. Only a `Root`
+/// target and unknown types are dropped. This feeds the share-key index, not a
+/// listing.
+fn shared_items(page: &SharedWithMeResponse) -> Vec<SharedWithMeItem> {
+    items_of(page, |kind| kind.is_drive_item() || kind.is_photos_item())
+}
+
+fn items_of(
+    page: &SharedWithMeResponse,
+    keep: impl Fn(ShareTargetType) -> bool,
+) -> Vec<SharedWithMeItem> {
     page.links
         .iter()
-        .filter(|link| {
-            ShareTargetType::from_raw(link.share_target_type)
-                .is_some_and(ShareTargetType::is_drive_item)
-        })
+        .filter(|link| ShareTargetType::from_raw(link.share_target_type).is_some_and(&keep))
         .map(|link| SharedWithMeItem {
             uid: NodeUid::new(link.volume_id.clone(), link.link_id.clone()),
             share_id: link.share_id.clone(),
@@ -9696,7 +9808,7 @@ mod tests {
         context_share_path, drive_items, has_active_regular_volume, is_expired_upload_token,
         is_listable_revision_state, is_upload_timeout, join_node_path, missing_related_links,
         path_segments, photos_only_in_album, read_ahead, record_transfer_outcome,
-        resolve_parent_keys, run_context_share_mutation, share_membership_from_dto,
+        resolve_parent_keys, run_context_share_mutation, share_membership_from_dto, shared_items,
         small_upload_applicable, small_upload_body, small_upload_content_budget,
         small_upload_should_fall_back, split_link_password, take_block_target,
         take_thumbnail_target, to_drive_event, validate_node_name,
@@ -9853,6 +9965,17 @@ mod tests {
         assert_eq!(items[1].share_id, ShareId::new("share-file"));
         assert_eq!(items[2].uid.link_id, LinkId::new("vendor"));
         assert_eq!(items[2].share_id, ShareId::new("share-vendor"));
+
+        // The share-key index also needs the albums and photos, which the
+        // Photos client opens through their membership share.
+        let indexed: Vec<_> = shared_items(&page)
+            .into_iter()
+            .map(|item| item.uid.link_id)
+            .collect();
+        assert_eq!(
+            indexed,
+            ["folder", "album", "file", "vendor"].map(LinkId::new)
+        );
     }
 
     #[test]

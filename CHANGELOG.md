@@ -7,6 +7,33 @@ commits a change ports are recorded in [UPSTREAM_SYNC.md](UPSTREAM_SYNC.md).
 
 This file starts after 0.9.2; earlier changes are in the git history.
 
+## [Unreleased]
+
+### Added
+
+- **Public link URLs can point at another host.**
+  `ProtonDriveClient::with_public_link_base` sets the origin the client builds
+  public link URLs on; it defaults to `DEFAULT_PUBLIC_LINK_BASE`
+  (`https://drive.proton.me`). Only URLs the client rebuilds itself use it,
+  which today means `list_bookmarks`: the API answers bookmarks with a token
+  only. Links answered with a `PublicUrl` keep the server's URL.
+
+### Fixed
+
+- **Members can open photos in an album another user shares.** A shared album
+  is parentless on its owner's photos volume and wrapped to the member's
+  share, but the photos path opened every parentless node with the caller's
+  own Photos share key and failed with `failed to decrypt: missing key`. The
+  `v2/sharedwithme` share index now records albums and photos too, and the
+  photos path looks a parentless node up there before falling back to the
+  Photos share. Downloading, copying and saving such photos now works.
+- **Renaming or moving a shared node no longer breaks its name for
+  members.** `rename_node` and moves encrypted the new name under a fresh
+  session key, while the share's `NameKeyPacket` still held the old one, so a
+  member's `get_node` failed with "Modification Detection Code error". The
+  name is now encrypted under its current session key, as the TypeScript SDK
+  does.
+
 ## [0.12.11] — 2026-11-29
 
 ### Changed
