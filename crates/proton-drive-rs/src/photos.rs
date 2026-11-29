@@ -144,10 +144,17 @@ impl ProtonPhotosClient {
     }
 
     /// The photos root folder, or `None` when the account has no photos volume.
-    /// Read-only: unlike C# `GetOrCreatePhotosFolderAsync`, it does not create
-    /// one (volume creation is not yet ported).
+    /// Read-only; [`get_or_create_photos_root`](Self::get_or_create_photos_root)
+    /// creates the volume when it is missing.
     pub async fn get_photos_root(&self) -> Result<Option<Node>> {
         self.drive.get_photos_root().await
+    }
+
+    /// The photos root folder, creating the account's photos volume first when
+    /// it has none. C# `GetOrCreatePhotosFolderAsync`. Uploading a photo does
+    /// the same.
+    pub async fn get_or_create_photos_root(&self) -> Result<Node> {
+        self.drive.get_or_create_photos_root().await
     }
 
     /// Fetch a single photo node's decrypted metadata, or `None` if it does not
@@ -207,8 +214,8 @@ impl ProtonPhotosClient {
     /// Upload `contents` as a new photo named `name`, returning its [`NodeUid`].
     ///
     /// Buffered, legacy SEIPDv1, no thumbnails. C#
-    /// `ProtonPhotosClient.GetFileUploaderAsync`. Errors when the account has no
-    /// photos volume.
+    /// `ProtonPhotosClient.GetFileUploaderAsync`. An account without a photos
+    /// volume gets one first, as in C#.
     pub async fn upload_photo(
         &self,
         name: &str,

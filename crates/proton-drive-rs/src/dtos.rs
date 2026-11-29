@@ -1188,6 +1188,49 @@ pub struct VolumeCreationRequest {
     pub folder_hash_key: String,
 }
 
+/// `POST photos/volumes` request body: create the account's photos volume
+/// with its photos share and root folder. Mirrors C#
+/// `PhotosVolumeCreationRequest` (upstream `CreatePhotoShareRequestDto`). The
+/// keys are the same kind [`VolumeCreationRequest`] carries, grouped by share
+/// and link.
+#[derive(Debug, Serialize)]
+pub struct PhotosVolumeCreationRequest {
+    #[serde(rename = "Share")]
+    pub share: PhotosVolumeShareCreation,
+    #[serde(rename = "Link")]
+    pub link: PhotosVolumeLinkCreation,
+}
+
+/// C# `PhotosVolumeShareCreationParameters` (upstream `ShareDataDto`).
+#[derive(Debug, Serialize)]
+pub struct PhotosVolumeShareCreation {
+    #[serde(rename = "AddressID")]
+    pub address_id: AddressId,
+    #[serde(rename = "AddressKeyID")]
+    pub address_key_id: AddressKeyId,
+    #[serde(rename = "Key")]
+    pub key: String,
+    #[serde(rename = "Passphrase")]
+    pub passphrase: String,
+    #[serde(rename = "PassphraseSignature")]
+    pub passphrase_signature: String,
+}
+
+/// C# `PhotosVolumeLinkCreationParameters` (upstream `LinkDataDto`).
+#[derive(Debug, Serialize)]
+pub struct PhotosVolumeLinkCreation {
+    #[serde(rename = "Name")]
+    pub name: String,
+    #[serde(rename = "NodeKey")]
+    pub node_key: String,
+    #[serde(rename = "NodePassphrase")]
+    pub node_passphrase: String,
+    #[serde(rename = "NodePassphraseSignature")]
+    pub node_passphrase_signature: String,
+    #[serde(rename = "NodeHashKey")]
+    pub node_hash_key: String,
+}
+
 /// `POST v2/volumes/{vid}/folders` response.
 #[derive(Debug, Deserialize)]
 pub struct FolderCreationResponse {

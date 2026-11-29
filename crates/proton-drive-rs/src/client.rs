@@ -66,7 +66,8 @@ use crate::dtos::{
     LinkDetailsResponse, LinkDto, LinkType, LocationExtendedAttributes, ModulusResponse,
     MoveLinkRequest, MoveMultipleLinksItem, MoveMultipleLinksRequest, MultipleLinksRequest,
     MyFilesShareResponse, NodeNameAvailabilityRequest, NodeNameAvailabilityResponse,
-    PhotoTagsRequest, PhotosAttributesDto, PublicLinkSettingsDto, RemovePhotosFromAlbumRequest,
+    PhotoTagsRequest, PhotosAttributesDto, PhotosVolumeCreationRequest, PhotosVolumeLinkCreation,
+    PhotosVolumeShareCreation, PublicLinkSettingsDto, RemovePhotosFromAlbumRequest,
     RenameLinkRequest, ReportRecentlyAccessedItem, ReportRecentlyAccessedRequest, RevisionConflict,
     RevisionCreationRequest, RevisionCreationResponse, RevisionDto, RevisionListItemDto,
     RevisionListResponse, RevisionMetadataResponse, RevisionUpdateRequest, ShareInvitationDto,
@@ -3061,8 +3062,8 @@ impl ProtonDriveClient {
     /// `RevisionWriter.CreatePhotosRevisionUpdateRequest`: the draft is a normal
     /// file under the photos root (photos-routed key/hash-key resolution and the
     /// photos share's membership address), and the seal adds a `Photo` attribute
-    /// block. Errors when the account has no photos volume. Live validation
-    /// pending.
+    /// block. An account without a photos volume gets one first. Live
+    /// validation pending.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn upload_photo_from<R: Read + Send>(
         &self,
@@ -3076,11 +3077,9 @@ impl ProtonDriveClient {
     ) -> Result<NodeUid> {
         let mut timer = self.telemetry.start("upload_photo");
         timer.attr("aead", aead);
-        if !self.ensure_photos().await? {
-            return Err(ProtonError::invalid_operation(
-                "account has no photos volume",
-            ));
-        }
+        // C# uploads through `GetOrCreatePhotosFolderAsync`, so the first
+        // photo of an account creates its photos volume.
+        self.ensure_or_create_photos().await?;
         let parent_uid = self
             .cache
             .lock()
@@ -6552,6 +6551,74 @@ impl ProtonDriveClient {
         Ok(true)
     }
 
+    /// As [`ensure_photos`](Self::ensure_photos), but an account without a
+    /// photos volume gets one. Mirrors C#
+    /// `PhotosNodeOperations.GetOrCreatePhotosFolderAsync`.
+    pub(crate) async fn ensure_or_create_photos(&self) -> Result<()> {
+        if self.ensure_photos().await? {
+            return Ok(());
+        }
+        {
+            // A concurrent caller may have created it while this one waited.
+            let _guard = self.bootstrap.photos.lock().await;
+            if self.cache.lock().await.photos_volume_exists != Some(true) {
+                match self.create_photos_volume().await {
+                    Ok(()) => {}
+                    // Another client of the account got there first.
+                    Err(ProtonError::Api(e))
+                        if e.code == proton_sdk::api::ResponseCode::AlreadyExists => {}
+                    Err(e) => return Err(e),
+                }
+                self.cache.lock().await.photos_volume_exists = None;
+            }
+        }
+        if self.ensure_photos().await? {
+            Ok(())
+        } else {
+            Err(ProtonError::invalid_operation(
+                "the photos volume was created but cannot be read back",
+            ))
+        }
+    }
+
+    /// Create the account's photos volume (photos share and root folder).
+    ///
+    /// Mirrors C# `VolumeOperations.CreatePhotosVolumeAsync`: the same key
+    /// material as My Files, built against the default address's primary key,
+    /// sent to `POST photos/volumes`. The caller reads it back through
+    /// [`ensure_photos`](Self::ensure_photos).
+    async fn create_photos_volume(&self) -> Result<()> {
+        let mut timer = self.telemetry.start("create_photos_volume");
+
+        let address = self.account.default_address().await?;
+        let address_keys = self.account.address_private_keys(&address.id).await?;
+        let address_key = address_keys
+            .get(address.primary_key_index)
+            .ok_or_else(|| ProtonError::invalid_operation("default address has no primary key"))?;
+
+        let material = build_volume_creation_material(address_key, "root")?;
+        let request = PhotosVolumeCreationRequest {
+            share: PhotosVolumeShareCreation {
+                address_id: address.id.clone(),
+                address_key_id: address.primary_key_id.clone(),
+                key: material.share_key_armored,
+                passphrase: material.share_passphrase,
+                passphrase_signature: material.share_passphrase_signature,
+            },
+            link: PhotosVolumeLinkCreation {
+                name: material.folder_name,
+                node_key: material.folder_key_armored,
+                node_passphrase: material.folder_passphrase,
+                node_passphrase_signature: material.folder_passphrase_signature,
+                node_hash_key: material.folder_hash_key,
+            },
+        };
+
+        let _: proton_sdk::api::ApiResponse = self.http.post("photos/volumes", &request).await?;
+        timer.success();
+        Ok(())
+    }
+
     async fn photos_share_key(&self) -> Result<PrivateKey> {
         if !self.ensure_photos().await? {
             return Err(ProtonError::invalid_operation(
@@ -6577,6 +6644,15 @@ impl ProtonDriveClient {
             .photos_share
             .as_ref()
             .map(|share| share.share_id.clone())
+    }
+
+    /// The Photos root folder, creating the photos volume when the account has
+    /// none. C# `PhotosNodeOperations.GetOrCreatePhotosFolderAsync`.
+    pub(crate) async fn get_or_create_photos_root(&self) -> Result<Node> {
+        self.ensure_or_create_photos().await?;
+        self.get_photos_root()
+            .await?
+            .ok_or_else(|| ProtonError::invalid_operation("the photos root folder cannot be read"))
     }
 
     /// The Photos root folder, or `None` if the account has no photos volume.
