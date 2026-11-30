@@ -250,7 +250,7 @@ const MAX_NODE_NAME_LENGTH: usize = 255;
 /// for astral-plane characters, and neither matches the server's own byte
 /// accounting — this is a client-side guard against obviously bad input, not the
 /// authority.
-fn validate_node_name(name: &str) -> Result<()> {
+pub(crate) fn validate_node_name(name: &str) -> Result<()> {
     if name.is_empty() {
         return Err(ProtonError::invalid_operation("Name must not be empty"));
     }
@@ -462,28 +462,30 @@ pub enum RevisionUpload {
     Trashed,
 }
 
-struct RevisionDraft {
-    volume_id: VolumeId,
-    link_id: LinkId,
-    revision_id: String,
-    node_key: PrivateKey,
-    content_key: ContentKey,
-    address_id: AddressId,
-    email: String,
-    signing_key: PrivateKey,
+pub(crate) struct RevisionDraft {
+    pub(crate) volume_id: VolumeId,
+    pub(crate) link_id: LinkId,
+    pub(crate) revision_id: String,
+    pub(crate) node_key: PrivateKey,
+    pub(crate) content_key: ContentKey,
+    /// The signer's address, or `None` for an anonymous public link
+    /// visitor, who signs with node keys and names no address.
+    pub(crate) address_id: Option<AddressId>,
+    pub(crate) email: Option<String>,
+    pub(crate) signing_key: PrivateKey,
     /// The parent folder's hash key (HMAC key). Carried from draft creation so a
     /// photo seal can compute its `ContentHash` without re-fetching it. Empty for
     /// new-revision drafts (which don't recompute it).
-    parent_hash_key: Vec<u8>,
+    pub(crate) parent_hash_key: Vec<u8>,
 }
 
 /// Outcome of writing every content block of a revision: the content manifest
 /// (concatenated ciphertext SHA-256 digests, in index order) plus the metadata
 /// the sealing step records in the revision's extended attributes.
-struct BlockWriteResult {
-    manifest: Vec<u8>,
-    block_sizes: Vec<i32>,
-    total_size: i64,
+pub(crate) struct BlockWriteResult {
+    pub(crate) manifest: Vec<u8>,
+    pub(crate) block_sizes: Vec<i32>,
+    pub(crate) total_size: i64,
     sha1_hex: String,
 }
 
@@ -533,7 +535,7 @@ struct UploadJob {
 /// `upload_file_from` unspawnable (see `tests/spawnable.rs`).
 #[derive(Clone)]
 struct UploadContext {
-    address_id: AddressId,
+    address_id: Option<AddressId>,
     volume_id: VolumeId,
     link_id: LinkId,
     revision_id: String,
@@ -3196,7 +3198,7 @@ impl ProtonDriveClient {
             passphrase_signature,
             key: node.locked_armored,
             node_hash_key,
-            signature_email: email,
+            signature_email: Some(email),
             extended_attributes,
         };
 
@@ -3330,7 +3332,7 @@ impl ProtonDriveClient {
         let request = RenameLinkRequest {
             name: encrypted_name,
             name_hash,
-            name_signature_email: email,
+            name_signature_email: Some(email),
             media_type,
             original_hash,
         };
@@ -5305,7 +5307,7 @@ impl ProtonDriveClient {
         let request = RenameLinkRequest {
             name: encrypted_name,
             name_hash: String::new(),
-            name_signature_email: email,
+            name_signature_email: Some(email),
             media_type: None,
             original_hash: String::new(),
         };
@@ -5475,7 +5477,7 @@ impl ProtonDriveClient {
             media_type: media_type.to_owned(),
             content_key_packet: BASE64.encode(&content_key_packet),
             content_key_signature,
-            signature_address: email.clone(),
+            signature_address: Some(email.clone()),
             client_uid: Some(self.http.session_id().to_string()),
             intended_upload_size,
         };
@@ -5548,8 +5550,8 @@ impl ProtonDriveClient {
             revision_id: created.file.revision_id,
             node_key: node.key,
             content_key,
-            address_id,
-            email,
+            address_id: Some(address_id),
+            email: Some(email),
             signing_key,
             parent_hash_key,
         })
@@ -5670,8 +5672,8 @@ impl ProtonDriveClient {
             revision_id: created.revision.revision_id,
             node_key,
             content_key,
-            address_id,
-            email,
+            address_id: Some(address_id),
+            email: Some(email),
             signing_key,
             parent_hash_key: Vec::new(),
         })
@@ -5742,325 +5744,28 @@ impl ProtonDriveClient {
         }
     }
 
-    /// Encrypt, sign, verify and upload every content block of a draft revision,
-    /// accumulating the content manifest and extended-attribute metadata.
-    ///
-    /// Two halves run concurrently, mirroring the TypeScript SDK's
-    /// `internal/upload/streamUploader.ts`: an **encryptor** reads the plaintext
-    /// block by block and hands encrypted blocks to an **uploader** over a
-    /// bounded channel; the uploader asks for upload tokens for every block that
-    /// is ready (one `POST blocks` per batch, thumbnails riding the first one)
-    /// and pushes up to [`MAX_CONCURRENT_BLOCK_UPLOADS`] of them at a time.
-    ///
-    /// Both halves stay on *this* task: `reader` is only `Read + Send`, never
-    /// `'static` (`upload_file` hands in a `&[u8]`), so it cannot move into a
-    /// spawned task. Only the CPU-bound per-block crypto is offloaded, via
-    /// `spawn_blocking`.
-    ///
-    /// Unlike TS, which keeps a sliding window, a batch's tokens are requested
-    /// once the previous batch has finished storing. That costs one round-trip
-    /// per batch of overlap and keeps the ordering bookkeeping trivial.
-    ///
-    /// Thumbnail digests lead the manifest in `ThumbnailType` order and content
-    /// digests follow in block-index order — the layout the download path
-    /// verifies, unchanged even though blocks now reach storage out of order
-    /// (each block carries its index on the wire). SHA-1, block sizes and the
-    /// total-size counter are folded by the encryptor, in order. An empty reader
-    /// yields zero content blocks (an empty file).
+    /// Write a draft's content and thumbnails through [`BlockPipeline`].
     async fn write_blocks<R: Read + Send>(
         &self,
         draft: &RevisionDraft,
-        mut reader: R,
-        mut thumbnails: Vec<Thumbnail>,
+        reader: R,
+        thumbnails: Vec<Thumbnail>,
     ) -> Result<BlockWriteResult> {
-        // Confirm the verification input matches our node/content key.
-        let verification_code = self
-            .fetch_verification_code(
-                &draft.volume_id,
-                &draft.link_id,
-                &draft.revision_id,
-                &draft.node_key,
-            )
-            .await?;
-
-        // Thumbnails are encrypted up front, in type order: the API only issues
-        // thumbnail upload tokens with the *first* block-token request (TS
-        // `requestAndInitiateUpload`), and they are tiny enough that encrypting
-        // them inline costs nothing.
-        thumbnails.sort_by_key(|t| t.thumbnail_type);
-        let encrypted_thumbnails = thumbnails
-            .iter()
-            .map(|thumbnail| encrypt_thumbnail_block(draft, thumbnail))
-            .collect::<Result<Vec<_>>>()?;
-        let thumbnail_digests: Vec<[u8; 32]> =
-            encrypted_thumbnails.iter().map(|t| t.digest).collect();
-
-        let (tx, rx) = mpsc::channel(MAX_BUFFERED_UPLOAD_BLOCKS);
-        let (written, content_digests) = tokio::try_join!(
-            self.encrypt_content_blocks(draft, &mut reader, &verification_code, tx),
-            self.upload_prepared_blocks(draft, rx, encrypted_thumbnails),
-        )?;
-        let (block_sizes, total_size, sha1_hex) = written;
-
-        if content_digests.len() != block_sizes.len() {
-            return Err(ProtonError::invalid_operation(format!(
-                "upload stored {} of {} content blocks",
-                content_digests.len(),
-                block_sizes.len()
-            )));
-        }
-
-        Ok(BlockWriteResult {
-            manifest: assemble_manifest(&thumbnail_digests, content_digests),
-            block_sizes,
-            total_size,
-            sha1_hex,
-        })
+        self.block_pipeline()
+            .write_blocks(draft, reader, thumbnails)
+            .await
     }
 
-    /// Read `reader` one [`DEFAULT_BLOCK_SIZE`] block at a time, encrypt and sign
-    /// each block off the runtime, and hand it to the uploader over `tx`.
-    ///
-    /// Returns the per-block plaintext sizes, the total plaintext size and the
-    /// hex SHA-1 of the whole plaintext — all folded as each block is *read*,
-    /// which is why reading stays sequential. The PGP half of each block runs on
-    /// the blocking pool, [`MAX_CONCURRENT_BLOCK_ENCRYPTS`] at a time, and blocks
-    /// leave in index order regardless of which finishes first
-    /// ([`FuturesOrdered`]) — not for the uploader's sake, which indexes blocks
-    /// on the wire anyway, but so a stall cannot reorder the channel.
-    async fn encrypt_content_blocks<R: Read + Send>(
-        &self,
-        draft: &RevisionDraft,
-        reader: &mut R,
-        verification_code: &[u8],
-        tx: mpsc::Sender<PreparedBlock>,
-    ) -> Result<(Vec<i32>, i64, String)> {
-        let mut block_sizes = Vec::new();
-        let mut sha1 = Sha1::new();
-        let mut total_size: i64 = 0;
-
-        // Block indices are 1-based (C# `blockNumber = i + 1`).
-        let mut index = 1_i32;
-        let mut reader_drained = false;
-        // Each entry pairs the encrypt task with the in-flight permit its block
-        // holds, so the permit lives exactly as long as the block does.
-        let mut encrypting = FuturesOrdered::new();
-
-        loop {
-            while !reader_drained && encrypting.len() < MAX_CONCURRENT_BLOCK_ENCRYPTS {
-                // The client-wide in-flight block permit, held until this block's
-                // ciphertext has been stored.
-                //
-                // Only *wait* for one when nothing is in flight. A block being
-                // encrypted already holds a permit and cannot release it until it
-                // has been sent, uploaded and dropped — so blocking here while
-                // holding one would deadlock as soon as the pool is smaller than
-                // this window, which `with_max_inflight_blocks(1)` makes exact.
-                // With something to drain, an unavailable permit just means the
-                // window is as wide as the pool currently allows.
-                let permit = if encrypting.is_empty() {
-                    self.block_slots().acquire_owned().await.map_err(|e| {
-                        ProtonError::invalid_operation(format!("block slots closed: {e}"))
-                    })?
-                } else {
-                    match self.block_slots().try_acquire_owned() {
-                        Ok(permit) => permit,
-                        Err(TryAcquireError::NoPermits) => break,
-                        Err(e) => {
-                            return Err(ProtonError::invalid_operation(format!(
-                                "block slots closed: {e}"
-                            )));
-                        }
-                    }
-                };
-
-                // A fresh buffer per block rather than one reused across the
-                // loop: the plaintext is moved into the blocking encrypt task,
-                // and copying 4 MiB out of a shared buffer would cost as much as
-                // allocating.
-                let mut buf = vec![0u8; DEFAULT_BLOCK_SIZE];
-                let n = read_full_block(reader, &mut buf)?;
-                if n == 0 {
-                    reader_drained = true;
-                    break;
-                }
-                buf.truncate(n);
-
-                sha1.update(&buf);
-                total_size += n as i64;
-                block_sizes.push(n as i32);
-
-                let content_key = draft.content_key.clone();
-                let node_key = draft.node_key.clone();
-                let signing_key = draft.signing_key.clone();
-                let code = verification_code.to_vec();
-                let encrypt = tokio::task::spawn_blocking(move || {
-                    encrypt_content_block(&content_key, &node_key, &signing_key, &code, index, &buf)
-                });
-                encrypting.push_back(async move { (encrypt.await, permit) });
-                index += 1;
-            }
-
-            let Some((encrypted, permit)) = encrypting.next().await else {
-                // Reader drained and nothing left in flight.
-                break;
-            };
-            let (ciphertext, digest, request) = encrypted.map_err(|e| {
-                ProtonError::invalid_operation(format!("block encrypt task failed: {e}"))
-            })??;
-
-            let prepared = PreparedBlock {
-                ciphertext,
-                digest,
-                request,
-                permit,
-            };
-            if tx.send(prepared).await.is_err() {
-                // The uploader is gone, which means it failed: `try_join!` will
-                // surface its error rather than anything we could say here.
-                break;
-            }
+    /// The upload half of this client: its HTTP client and block slots.
+    pub(crate) fn block_pipeline(&self) -> BlockPipeline {
+        BlockPipeline {
+            http: self.http.clone(),
+            block_slots: self.block_slots(),
         }
-
-        Ok((block_sizes, total_size, hex::encode(sha1.finalize())))
     }
 
-    /// Take encrypted blocks off `rx`, request upload targets for each batch and
-    /// store the ciphertext, [`MAX_CONCURRENT_BLOCK_UPLOADS`] blocks at a time.
-    ///
-    /// Returns `(block index, ciphertext digest)` per stored content block, in
-    /// completion order — the caller sorts. Thumbnails ride the first batch and
-    /// contribute no entries; their digests are already known to the caller.
-    async fn upload_prepared_blocks(
-        &self,
-        draft: &RevisionDraft,
-        mut rx: mpsc::Receiver<PreparedBlock>,
-        thumbnails: Vec<EncryptedThumbnail>,
-    ) -> Result<Vec<(i32, [u8; 32])>> {
-        let context = UploadContext::from_draft(draft);
-        // Both are local to this one file's upload: a timeout downshift must not
-        // leak into other transfers (TS `limitUploadCapacity`).
-        let limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_BLOCK_UPLOADS));
-        let downshifted = Arc::new(AtomicBool::new(false));
-
-        let mut pending_thumbnails = thumbnails;
-        let mut digests = Vec::new();
-        let mut batch: Vec<PreparedBlock> = Vec::with_capacity(MAX_BUFFERED_UPLOAD_BLOCKS + 1);
-
-        loop {
-            // Blocks the encryptor has finished so far, however many that is:
-            // one token request per batch instead of one per block.
-            if rx
-                .recv_many(&mut batch, MAX_BUFFERED_UPLOAD_BLOCKS + 1)
-                .await
-                == 0
-            {
-                break;
-            }
-
-            let stored = self
-                .upload_batch(
-                    &context,
-                    &limiter,
-                    &downshifted,
-                    std::mem::take(&mut batch),
-                    std::mem::take(&mut pending_thumbnails),
-                )
-                .await?;
-            digests.extend(stored);
-        }
-
-        // A file with thumbnails but no content at all still has to ship them,
-        // and they never got a batch to ride along with.
-        if !pending_thumbnails.is_empty() {
-            self.upload_batch(
-                &context,
-                &limiter,
-                &downshifted,
-                Vec::new(),
-                pending_thumbnails,
-            )
-            .await?;
-        }
-
-        Ok(digests)
-    }
-
-    /// Request upload targets for one batch of encrypted blocks (plus any
-    /// thumbnails still waiting for their first request) and store them,
-    /// [`MAX_CONCURRENT_BLOCK_UPLOADS`] at a time.
-    async fn upload_batch(
-        &self,
-        context: &UploadContext,
-        limiter: &Arc<Semaphore>,
-        downshifted: &Arc<AtomicBool>,
-        batch: Vec<PreparedBlock>,
-        thumbnails: Vec<EncryptedThumbnail>,
-    ) -> Result<Vec<(i32, [u8; 32])>> {
-        let requests: Vec<BlockCreationRequest> =
-            batch.iter().map(|block| block.request.clone()).collect();
-        let thumbnail_requests: Vec<ThumbnailCreationRequest> = thumbnails
-            .iter()
-            .map(|thumbnail| thumbnail.request.clone())
-            .collect();
-        let prepared =
-            request_upload_targets(&self.http, context, requests, thumbnail_requests).await?;
-        let mut block_targets = prepared.upload_targets;
-        let mut thumbnail_targets = prepared.thumbnail_upload_targets;
-
-        let mut jobs = Vec::with_capacity(batch.len() + thumbnails.len());
-        for thumbnail in thumbnails {
-            let target = take_thumbnail_target(&mut thumbnail_targets, thumbnail.thumbnail_type)
-                .ok_or_else(|| {
-                    ProtonError::invalid_operation(format!(
-                        "thumbnail upload preparation returned no target for type {}",
-                        thumbnail.thumbnail_type
-                    ))
-                })?;
-            jobs.push(UploadJob {
-                index: None,
-                ciphertext: thumbnail.ciphertext,
-                digest: thumbnail.digest,
-                request: None,
-                target,
-                permit: None,
-            });
-        }
-        for block in batch {
-            let index = block.request.index;
-            let target = take_block_target(&mut block_targets, index).ok_or_else(|| {
-                ProtonError::invalid_operation(format!(
-                    "block upload preparation returned no target for block {index}"
-                ))
-            })?;
-            jobs.push(UploadJob {
-                index: Some(index),
-                ciphertext: block.ciphertext,
-                digest: block.digest,
-                request: Some(block.request),
-                target,
-                permit: Some(block.permit),
-            });
-        }
-
-        // Each job owns everything it needs; nothing borrows the draft, so this
-        // future stays `tokio::spawn`-able for callers (see `tests/spawnable.rs`).
-        let stored: Vec<Option<(i32, [u8; 32])>> = stream::iter(jobs.into_iter().map(|job| {
-            let http = self.http.clone();
-            let context = context.clone();
-            let limiter = limiter.clone();
-            let downshifted = downshifted.clone();
-            async move { upload_one_block(&http, &context, job, &limiter, &downshifted).await }
-        }))
-        .buffer_unordered(MAX_CONCURRENT_BLOCK_UPLOADS)
-        .try_collect()
-        .await?;
-
-        Ok(stored.into_iter().flatten().collect())
-    }
-
-    /// Seal a draft revision: PUT a signed content manifest plus encrypted +
-    /// signed extended attributes, making the revision active.
+    /// Seal a draft revision through [`BlockPipeline::seal`], then drop the
+    /// file from the entity cache.
     async fn seal_revision(
         &self,
         draft: &RevisionDraft,
@@ -6069,41 +5774,15 @@ impl ProtonDriveClient {
         photos_attributes: Option<PhotosAttributesDto>,
         location: Option<PhotoLocation>,
     ) -> Result<()> {
-        let manifest_signature = draft.signing_key.sign_detached(&written.manifest)?;
-
-        let extended_attributes = ExtendedAttributes {
-            common: CommonExtendedAttributes {
-                size: Some(written.total_size),
-                modification_time: modification_time.map(format_modification_time),
-                block_sizes: Some(written.block_sizes.clone()),
-                digests: Some(FileContentDigests {
-                    sha1: written.sha1_hex.clone(),
-                }),
-            },
-            location: location.map(|location| LocationExtendedAttributes {
-                latitude: location.latitude,
-                longitude: location.longitude,
-            }),
-        };
-        let xattr_json = serde_json::to_vec(&extended_attributes)
-            .map_err(|e| ProtonError::invalid_operation(format!("serialize xattr: {e}")))?;
-        let encrypted_xattr =
-            draft
-                .node_key
-                .encrypt_and_sign(&draft.signing_key, &xattr_json, false, true)?;
-
-        let seal_request = RevisionUpdateRequest {
-            manifest_signature,
-            signature_address: draft.email.clone(),
-            checksum_verified: false,
-            extended_attributes: Some(encrypted_xattr),
-            photos_attributes,
-        };
-        let seal_path = format!(
-            "v2/volumes/{}/files/{}/revisions/{}",
-            draft.volume_id, draft.link_id, draft.revision_id
-        );
-        let _: proton_sdk::api::ApiResponse = self.http.put(&seal_path, &seal_request).await?;
+        self.block_pipeline()
+            .seal(
+                draft,
+                written,
+                modification_time,
+                photos_attributes,
+                location,
+            )
+            .await?;
         // The cached node still names the revision this one replaced, and a
         // read served from it reported that as active until an event came in.
         // The revision is sealed whatever happens here, so a cache that cannot
@@ -6248,33 +5927,6 @@ impl ProtonDriveClient {
             .folder_hash_keys
             .put(parent_uid.clone(), hash_key.clone());
         Ok(hash_key)
-    }
-
-    /// Fetch the block verification code, validating that the returned content
-    /// key packet decrypts under our node key (C# `NodeKeyAndSessionKey` check).
-    async fn fetch_verification_code(
-        &self,
-        volume_id: &VolumeId,
-        link_id: &LinkId,
-        revision_id: &str,
-        node_key: &PrivateKey,
-    ) -> Result<Vec<u8>> {
-        let path =
-            format!("v2/volumes/{volume_id}/links/{link_id}/revisions/{revision_id}/verification");
-        let response: BlockVerificationInputResponse = self.http.get(&path).await?;
-
-        let packet = BASE64
-            .decode(response.content_key_packet.trim())
-            .map_err(|e| {
-                ProtonError::invalid_operation(format!("decode verification packet: {e}"))
-            })?;
-        node_key.decrypt_content_key(&packet).map_err(|e| {
-            ProtonError::invalid_operation(format!("verification content key mismatch: {e}"))
-        })?;
-
-        BASE64
-            .decode(response.verification_code.trim())
-            .map_err(|e| ProtonError::invalid_operation(format!("decode verification code: {e}")))
     }
 
     /// Fetch every block of a revision (paginated), returning the revision
@@ -9253,7 +8905,7 @@ fn take_move_batch(queue: &mut VecDeque<PreparedMove>) -> Vec<PreparedMove> {
 /// *why* a link failed (C# `MoveNodesAsync`'s per-node result) get the machine
 /// -readable code, not just a message. `http_status` is the batch request's own
 /// 200: the transport succeeded, the individual link did not.
-fn aggregate_outcomes(response: AggregateLinksResponse) -> Vec<(LinkId, Result<()>)> {
+pub(crate) fn aggregate_outcomes(response: AggregateLinksResponse) -> Vec<(LinkId, Result<()>)> {
     response
         .responses
         .into_iter()
@@ -9302,7 +8954,7 @@ fn draft_cleanup_is_safe(error: &ProtonError, sealing: bool) -> bool {
 }
 
 /// HMAC-SHA256 of `data` under `key` (the parent folder hash key).
-fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
     let mut mac = <Hmac<Sha256>>::new_from_slice(key).expect("HMAC accepts any key length");
     mac.update(data);
     mac.finalize().into_bytes().to_vec()
@@ -9586,6 +9238,415 @@ fn take_thumbnail_target(
                 .position(|target| target.thumbnail_type.is_none())
         })?;
     Some(targets.remove(position))
+}
+
+/// Encrypts, stores and seals revision content over one HTTP client.
+///
+/// Holds nothing tied to an account, so both [`ProtonDriveClient`] and a
+/// public link visitor (whose client is rooted at `drive/unauth/`) upload
+/// through it: every path it calls is relative to that root.
+#[derive(Clone)]
+pub(crate) struct BlockPipeline {
+    pub(crate) http: ApiHttpClient,
+    pub(crate) block_slots: Arc<Semaphore>,
+}
+
+impl BlockPipeline {
+    /// Seal a draft revision: PUT a signed content manifest plus encrypted +
+    /// signed extended attributes, making the revision active.
+    pub(crate) async fn seal(
+        &self,
+        draft: &RevisionDraft,
+        written: &BlockWriteResult,
+        modification_time: Option<ModificationTime>,
+        photos_attributes: Option<PhotosAttributesDto>,
+        location: Option<PhotoLocation>,
+    ) -> Result<()> {
+        let manifest_signature = draft.signing_key.sign_detached(&written.manifest)?;
+
+        let extended_attributes = ExtendedAttributes {
+            common: CommonExtendedAttributes {
+                size: Some(written.total_size),
+                modification_time: modification_time.map(format_modification_time),
+                block_sizes: Some(written.block_sizes.clone()),
+                digests: Some(FileContentDigests {
+                    sha1: written.sha1_hex.clone(),
+                }),
+            },
+            location: location.map(|location| LocationExtendedAttributes {
+                latitude: location.latitude,
+                longitude: location.longitude,
+            }),
+        };
+        let xattr_json = serde_json::to_vec(&extended_attributes)
+            .map_err(|e| ProtonError::invalid_operation(format!("serialize xattr: {e}")))?;
+        let encrypted_xattr =
+            draft
+                .node_key
+                .encrypt_and_sign(&draft.signing_key, &xattr_json, false, true)?;
+
+        let seal_request = RevisionUpdateRequest {
+            manifest_signature,
+            signature_address: draft.email.clone(),
+            checksum_verified: false,
+            extended_attributes: Some(encrypted_xattr),
+            photos_attributes,
+        };
+        let seal_path = format!(
+            "v2/volumes/{}/files/{}/revisions/{}",
+            draft.volume_id, draft.link_id, draft.revision_id
+        );
+        let _: proton_sdk::api::ApiResponse = self.http.put(&seal_path, &seal_request).await?;
+        Ok(())
+    }
+
+    /// Encrypt, sign, verify and upload every content block of a draft revision,
+    /// accumulating the content manifest and extended-attribute metadata.
+    ///
+    /// Two halves run concurrently, mirroring the TypeScript SDK's
+    /// `internal/upload/streamUploader.ts`: an **encryptor** reads the plaintext
+    /// block by block and hands encrypted blocks to an **uploader** over a
+    /// bounded channel; the uploader asks for upload tokens for every block that
+    /// is ready (one `POST blocks` per batch, thumbnails riding the first one)
+    /// and pushes up to [`MAX_CONCURRENT_BLOCK_UPLOADS`] of them at a time.
+    ///
+    /// Both halves stay on *this* task: `reader` is only `Read + Send`, never
+    /// `'static` (`upload_file` hands in a `&[u8]`), so it cannot move into a
+    /// spawned task. Only the CPU-bound per-block crypto is offloaded, via
+    /// `spawn_blocking`.
+    ///
+    /// Unlike TS, which keeps a sliding window, a batch's tokens are requested
+    /// once the previous batch has finished storing. That costs one round-trip
+    /// per batch of overlap and keeps the ordering bookkeeping trivial.
+    ///
+    /// Thumbnail digests lead the manifest in `ThumbnailType` order and content
+    /// digests follow in block-index order — the layout the download path
+    /// verifies, unchanged even though blocks now reach storage out of order
+    /// (each block carries its index on the wire). SHA-1, block sizes and the
+    /// total-size counter are folded by the encryptor, in order. An empty reader
+    /// yields zero content blocks (an empty file).
+    pub(crate) async fn write_blocks<R: Read + Send>(
+        &self,
+        draft: &RevisionDraft,
+        mut reader: R,
+        mut thumbnails: Vec<Thumbnail>,
+    ) -> Result<BlockWriteResult> {
+        // Confirm the verification input matches our node/content key.
+        let verification_code = self
+            .fetch_verification_code(
+                &draft.volume_id,
+                &draft.link_id,
+                &draft.revision_id,
+                &draft.node_key,
+            )
+            .await?;
+
+        // Thumbnails are encrypted up front, in type order: the API only issues
+        // thumbnail upload tokens with the *first* block-token request (TS
+        // `requestAndInitiateUpload`), and they are tiny enough that encrypting
+        // them inline costs nothing.
+        thumbnails.sort_by_key(|t| t.thumbnail_type);
+        let encrypted_thumbnails = thumbnails
+            .iter()
+            .map(|thumbnail| encrypt_thumbnail_block(draft, thumbnail))
+            .collect::<Result<Vec<_>>>()?;
+        let thumbnail_digests: Vec<[u8; 32]> =
+            encrypted_thumbnails.iter().map(|t| t.digest).collect();
+
+        let (tx, rx) = mpsc::channel(MAX_BUFFERED_UPLOAD_BLOCKS);
+        let (written, content_digests) = tokio::try_join!(
+            self.encrypt_content_blocks(draft, &mut reader, &verification_code, tx),
+            self.upload_prepared_blocks(draft, rx, encrypted_thumbnails),
+        )?;
+        let (block_sizes, total_size, sha1_hex) = written;
+
+        if content_digests.len() != block_sizes.len() {
+            return Err(ProtonError::invalid_operation(format!(
+                "upload stored {} of {} content blocks",
+                content_digests.len(),
+                block_sizes.len()
+            )));
+        }
+
+        Ok(BlockWriteResult {
+            manifest: assemble_manifest(&thumbnail_digests, content_digests),
+            block_sizes,
+            total_size,
+            sha1_hex,
+        })
+    }
+
+    /// Read `reader` one [`DEFAULT_BLOCK_SIZE`] block at a time, encrypt and sign
+    /// each block off the runtime, and hand it to the uploader over `tx`.
+    ///
+    /// Returns the per-block plaintext sizes, the total plaintext size and the
+    /// hex SHA-1 of the whole plaintext — all folded as each block is *read*,
+    /// which is why reading stays sequential. The PGP half of each block runs on
+    /// the blocking pool, [`MAX_CONCURRENT_BLOCK_ENCRYPTS`] at a time, and blocks
+    /// leave in index order regardless of which finishes first
+    /// ([`FuturesOrdered`]) — not for the uploader's sake, which indexes blocks
+    /// on the wire anyway, but so a stall cannot reorder the channel.
+    async fn encrypt_content_blocks<R: Read + Send>(
+        &self,
+        draft: &RevisionDraft,
+        reader: &mut R,
+        verification_code: &[u8],
+        tx: mpsc::Sender<PreparedBlock>,
+    ) -> Result<(Vec<i32>, i64, String)> {
+        let mut block_sizes = Vec::new();
+        let mut sha1 = Sha1::new();
+        let mut total_size: i64 = 0;
+
+        // Block indices are 1-based (C# `blockNumber = i + 1`).
+        let mut index = 1_i32;
+        let mut reader_drained = false;
+        // Each entry pairs the encrypt task with the in-flight permit its block
+        // holds, so the permit lives exactly as long as the block does.
+        let mut encrypting = FuturesOrdered::new();
+
+        loop {
+            while !reader_drained && encrypting.len() < MAX_CONCURRENT_BLOCK_ENCRYPTS {
+                // The client-wide in-flight block permit, held until this block's
+                // ciphertext has been stored.
+                //
+                // Only *wait* for one when nothing is in flight. A block being
+                // encrypted already holds a permit and cannot release it until it
+                // has been sent, uploaded and dropped — so blocking here while
+                // holding one would deadlock as soon as the pool is smaller than
+                // this window, which `with_max_inflight_blocks(1)` makes exact.
+                // With something to drain, an unavailable permit just means the
+                // window is as wide as the pool currently allows.
+                let permit = if encrypting.is_empty() {
+                    self.block_slots
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|e| {
+                            ProtonError::invalid_operation(format!("block slots closed: {e}"))
+                        })?
+                } else {
+                    match self.block_slots.clone().try_acquire_owned() {
+                        Ok(permit) => permit,
+                        Err(TryAcquireError::NoPermits) => break,
+                        Err(e) => {
+                            return Err(ProtonError::invalid_operation(format!(
+                                "block slots closed: {e}"
+                            )));
+                        }
+                    }
+                };
+
+                // A fresh buffer per block rather than one reused across the
+                // loop: the plaintext is moved into the blocking encrypt task,
+                // and copying 4 MiB out of a shared buffer would cost as much as
+                // allocating.
+                let mut buf = vec![0u8; DEFAULT_BLOCK_SIZE];
+                let n = read_full_block(reader, &mut buf)?;
+                if n == 0 {
+                    reader_drained = true;
+                    break;
+                }
+                buf.truncate(n);
+
+                sha1.update(&buf);
+                total_size += n as i64;
+                block_sizes.push(n as i32);
+
+                let content_key = draft.content_key.clone();
+                let node_key = draft.node_key.clone();
+                let signing_key = draft.signing_key.clone();
+                let code = verification_code.to_vec();
+                let encrypt = tokio::task::spawn_blocking(move || {
+                    encrypt_content_block(&content_key, &node_key, &signing_key, &code, index, &buf)
+                });
+                encrypting.push_back(async move { (encrypt.await, permit) });
+                index += 1;
+            }
+
+            let Some((encrypted, permit)) = encrypting.next().await else {
+                // Reader drained and nothing left in flight.
+                break;
+            };
+            let (ciphertext, digest, request) = encrypted.map_err(|e| {
+                ProtonError::invalid_operation(format!("block encrypt task failed: {e}"))
+            })??;
+
+            let prepared = PreparedBlock {
+                ciphertext,
+                digest,
+                request,
+                permit,
+            };
+            if tx.send(prepared).await.is_err() {
+                // The uploader is gone, which means it failed: `try_join!` will
+                // surface its error rather than anything we could say here.
+                break;
+            }
+        }
+
+        Ok((block_sizes, total_size, hex::encode(sha1.finalize())))
+    }
+
+    /// Take encrypted blocks off `rx`, request upload targets for each batch and
+    /// store the ciphertext, [`MAX_CONCURRENT_BLOCK_UPLOADS`] blocks at a time.
+    ///
+    /// Returns `(block index, ciphertext digest)` per stored content block, in
+    /// completion order — the caller sorts. Thumbnails ride the first batch and
+    /// contribute no entries; their digests are already known to the caller.
+    async fn upload_prepared_blocks(
+        &self,
+        draft: &RevisionDraft,
+        mut rx: mpsc::Receiver<PreparedBlock>,
+        thumbnails: Vec<EncryptedThumbnail>,
+    ) -> Result<Vec<(i32, [u8; 32])>> {
+        let context = UploadContext::from_draft(draft);
+        // Both are local to this one file's upload: a timeout downshift must not
+        // leak into other transfers (TS `limitUploadCapacity`).
+        let limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_BLOCK_UPLOADS));
+        let downshifted = Arc::new(AtomicBool::new(false));
+
+        let mut pending_thumbnails = thumbnails;
+        let mut digests = Vec::new();
+        let mut batch: Vec<PreparedBlock> = Vec::with_capacity(MAX_BUFFERED_UPLOAD_BLOCKS + 1);
+
+        loop {
+            // Blocks the encryptor has finished so far, however many that is:
+            // one token request per batch instead of one per block.
+            if rx
+                .recv_many(&mut batch, MAX_BUFFERED_UPLOAD_BLOCKS + 1)
+                .await
+                == 0
+            {
+                break;
+            }
+
+            let stored = self
+                .upload_batch(
+                    &context,
+                    &limiter,
+                    &downshifted,
+                    std::mem::take(&mut batch),
+                    std::mem::take(&mut pending_thumbnails),
+                )
+                .await?;
+            digests.extend(stored);
+        }
+
+        // A file with thumbnails but no content at all still has to ship them,
+        // and they never got a batch to ride along with.
+        if !pending_thumbnails.is_empty() {
+            self.upload_batch(
+                &context,
+                &limiter,
+                &downshifted,
+                Vec::new(),
+                pending_thumbnails,
+            )
+            .await?;
+        }
+
+        Ok(digests)
+    }
+
+    /// Request upload targets for one batch of encrypted blocks (plus any
+    /// thumbnails still waiting for their first request) and store them,
+    /// [`MAX_CONCURRENT_BLOCK_UPLOADS`] at a time.
+    async fn upload_batch(
+        &self,
+        context: &UploadContext,
+        limiter: &Arc<Semaphore>,
+        downshifted: &Arc<AtomicBool>,
+        batch: Vec<PreparedBlock>,
+        thumbnails: Vec<EncryptedThumbnail>,
+    ) -> Result<Vec<(i32, [u8; 32])>> {
+        let requests: Vec<BlockCreationRequest> =
+            batch.iter().map(|block| block.request.clone()).collect();
+        let thumbnail_requests: Vec<ThumbnailCreationRequest> = thumbnails
+            .iter()
+            .map(|thumbnail| thumbnail.request.clone())
+            .collect();
+        let prepared =
+            request_upload_targets(&self.http, context, requests, thumbnail_requests).await?;
+        let mut block_targets = prepared.upload_targets;
+        let mut thumbnail_targets = prepared.thumbnail_upload_targets;
+
+        let mut jobs = Vec::with_capacity(batch.len() + thumbnails.len());
+        for thumbnail in thumbnails {
+            let target = take_thumbnail_target(&mut thumbnail_targets, thumbnail.thumbnail_type)
+                .ok_or_else(|| {
+                    ProtonError::invalid_operation(format!(
+                        "thumbnail upload preparation returned no target for type {}",
+                        thumbnail.thumbnail_type
+                    ))
+                })?;
+            jobs.push(UploadJob {
+                index: None,
+                ciphertext: thumbnail.ciphertext,
+                digest: thumbnail.digest,
+                request: None,
+                target,
+                permit: None,
+            });
+        }
+        for block in batch {
+            let index = block.request.index;
+            let target = take_block_target(&mut block_targets, index).ok_or_else(|| {
+                ProtonError::invalid_operation(format!(
+                    "block upload preparation returned no target for block {index}"
+                ))
+            })?;
+            jobs.push(UploadJob {
+                index: Some(index),
+                ciphertext: block.ciphertext,
+                digest: block.digest,
+                request: Some(block.request),
+                target,
+                permit: Some(block.permit),
+            });
+        }
+
+        // Each job owns everything it needs; nothing borrows the draft, so this
+        // future stays `tokio::spawn`-able for callers (see `tests/spawnable.rs`).
+        let stored: Vec<Option<(i32, [u8; 32])>> = stream::iter(jobs.into_iter().map(|job| {
+            let http = self.http.clone();
+            let context = context.clone();
+            let limiter = limiter.clone();
+            let downshifted = downshifted.clone();
+            async move { upload_one_block(&http, &context, job, &limiter, &downshifted).await }
+        }))
+        .buffer_unordered(MAX_CONCURRENT_BLOCK_UPLOADS)
+        .try_collect()
+        .await?;
+
+        Ok(stored.into_iter().flatten().collect())
+    }
+
+    /// Fetch the block verification code, validating that the returned content
+    /// key packet decrypts under our node key (C# `NodeKeyAndSessionKey` check).
+    async fn fetch_verification_code(
+        &self,
+        volume_id: &VolumeId,
+        link_id: &LinkId,
+        revision_id: &str,
+        node_key: &PrivateKey,
+    ) -> Result<Vec<u8>> {
+        let path =
+            format!("v2/volumes/{volume_id}/links/{link_id}/revisions/{revision_id}/verification");
+        let response: BlockVerificationInputResponse = self.http.get(&path).await?;
+
+        let packet = BASE64
+            .decode(response.content_key_packet.trim())
+            .map_err(|e| {
+                ProtonError::invalid_operation(format!("decode verification packet: {e}"))
+            })?;
+        node_key.decrypt_content_key(&packet).map_err(|e| {
+            ProtonError::invalid_operation(format!("verification content key mismatch: {e}"))
+        })?;
+
+        BASE64
+            .decode(response.verification_code.trim())
+            .map_err(|e| ProtonError::invalid_operation(format!("decode verification code: {e}")))
+    }
 }
 
 /// Store one encrypted blob, returning `(index, digest)` for a content block and
@@ -9887,7 +9948,7 @@ struct PhotoTargetPayload {
 /// Detection Code error"). The TypeScript SDK reuses the session key the same
 /// way. Should the current name not yield its session key, a fresh one is
 /// used, as before this reuse.
-fn reencrypt_name(
+pub(crate) fn reencrypt_name(
     current_key: &PrivateKey,
     current_name: &str,
     recipient: &PrivateKey,

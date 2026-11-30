@@ -20,7 +20,13 @@ This file starts after 0.9.2; earlier changes are in the git history.
   invite others and manage its public link
   (`PUT shares/{sid}/editors-can-share`), the TS SDK's `editorsCanShare`
   setting.
-
+- **Visitors write to editable public links.** `ProtonDrivePublicLinkClient`
+  gains `create_folder`, `rename_node`, `upload_file`, `upload_file_from`,
+  `upload_new_revision` and `delete_nodes` (`remove-mine`, nodes this
+  session made in the last hour). Each refuses a viewer link before any
+  request. Visitors sign as the TS SDK's anonymous users do: names and
+  passphrases with the parent's node key, content, manifest and extended
+  attributes with the file's own, and every signer email or address null.
 - **The SDK creates the photos volume.** `upload_photo` and the new
   `ProtonPhotosClient::get_or_create_photos_root` create the account's
   photos volume (`POST photos/volumes`) when it has none, as C#

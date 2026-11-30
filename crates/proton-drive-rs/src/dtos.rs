@@ -1041,8 +1041,9 @@ pub struct FileCreationRequest {
     pub content_key_packet: String,
     #[serde(rename = "ContentKeyPacketSignature")]
     pub content_key_signature: String,
+    /// `null` for an anonymous public link visitor (TS `AnonymousUser`).
     #[serde(rename = "SignatureAddress")]
-    pub signature_address: String,
+    pub signature_address: Option<String>,
     #[serde(rename = "ClientUID", skip_serializing_if = "Option::is_none")]
     pub client_uid: Option<String>,
     #[serde(rename = "IntendedUploadSize")]
@@ -1151,9 +1152,10 @@ pub struct FolderCreationRequest {
     pub key: String,
     #[serde(rename = "NodeHashKey")]
     pub node_hash_key: String,
-    /// Folder create uses `SignatureEmail` (file create uses `SignatureAddress`).
+    /// Folder create uses `SignatureEmail` (file create uses `SignatureAddress`);
+    /// `null` for an anonymous public link visitor.
     #[serde(rename = "SignatureEmail")]
-    pub signature_email: String,
+    pub signature_email: Option<String>,
     /// Encrypted+signed `ExtendedAttributes` JSON (modification time). C#
     /// `FolderCreationRequest.ExtendedAttributes`. Omitted when no modification
     /// time was supplied.
@@ -1255,8 +1257,9 @@ pub struct RenameLinkRequest {
     pub name: String,
     #[serde(rename = "Hash")]
     pub name_hash: String,
+    /// `null` for an anonymous public link visitor.
     #[serde(rename = "NameSignatureEmail")]
-    pub name_signature_email: String,
+    pub name_signature_email: Option<String>,
     #[serde(rename = "MIMEType")]
     pub media_type: Option<String>,
     #[serde(rename = "OriginalHash")]
@@ -1462,8 +1465,9 @@ pub struct BlockVerificationInputResponse {
 /// Mirrors C# `BlockUploadPreparationRequest`.
 #[derive(Debug, Serialize)]
 pub struct BlockUploadPreparationRequest {
+    /// `null` for an anonymous public link visitor (TS `AnonymousUser`).
     #[serde(rename = "AddressID")]
-    pub address_id: AddressId,
+    pub address_id: Option<AddressId>,
     #[serde(rename = "VolumeID")]
     pub volume_id: VolumeId,
     #[serde(rename = "LinkID")]
@@ -1550,8 +1554,9 @@ pub struct BlockUploadTarget {
 pub struct RevisionUpdateRequest {
     #[serde(rename = "ManifestSignature")]
     pub manifest_signature: String,
+    /// `null` for an anonymous public link visitor (TS `AnonymousUser`).
     #[serde(rename = "SignatureAddress")]
-    pub signature_address: String,
+    pub signature_address: Option<String>,
     #[serde(rename = "ChecksumVerified")]
     pub checksum_verified: bool,
     #[serde(rename = "XAttr", skip_serializing_if = "Option::is_none")]

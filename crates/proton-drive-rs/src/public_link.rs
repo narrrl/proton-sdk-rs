@@ -42,7 +42,7 @@ use tokio::sync::Semaphore;
 use proton_sdk::config::ProtonClientConfiguration;
 use proton_sdk::crypto::{
     ContentKey, DEFAULT_BIT_LENGTH, PrivateKey, decrypt_armored_with_password,
-    derive_key_passphrase, generate_proofs_trusting,
+    derive_key_passphrase, generate_node_hash_key, generate_node_key, generate_proofs_trusting,
 };
 use proton_sdk::error::{ProtonError, Result};
 use proton_sdk::http::{
@@ -52,16 +52,19 @@ use proton_sdk::ids::{LinkId, NodeUid, SessionId, VolumeId};
 use proton_sdk::telemetry::{NoopTelemetry, Telemetry};
 
 use crate::client::{
-    DEFAULT_MAX_INFLIGHT_BLOCKS, MAX_BATCH_COUNT, MAX_CONCURRENT_DETAIL_FETCHES,
-    MAX_THUMBNAIL_IDS_PER_REQUEST, parse_public_link_url,
+    BlockPipeline, DEFAULT_MAX_INFLIGHT_BLOCKS, MAX_BATCH_COUNT, MAX_CONCURRENT_DETAIL_FETCHES,
+    MAX_THUMBNAIL_IDS_PER_REQUEST, RevisionDraft, aggregate_outcomes, hmac_sha256,
+    parse_public_link_url, reencrypt_name, validate_node_name,
 };
 use crate::crypto::{decrypt_extended_attributes_unverified, decrypt_link};
 use crate::dtos::{
-    FileDto, FolderChildrenResponse, LinkDetailsDto, LinkDetailsRequest, LinkDetailsResponse,
-    LinkType, PublicLinkAuthRequest, PublicLinkAuthResponse, PublicLinkInfoResponse,
-    ThumbnailBlockListRequest, ThumbnailBlockListResponse,
+    AggregateLinksResponse, FileCreationRequest, FileCreationResponse, FileDto,
+    FolderChildrenResponse, FolderCreationRequest, FolderCreationResponse, LinkDetailsDto,
+    LinkDetailsRequest, LinkDetailsResponse, LinkType, MultipleLinksRequest, PublicLinkAuthRequest,
+    PublicLinkAuthResponse, PublicLinkInfoResponse, RenameLinkRequest, RevisionCreationRequest,
+    RevisionCreationResponse, ThumbnailBlockListRequest, ThumbnailBlockListResponse,
 };
-use crate::node::{FileThumbnail, Node, NodeKind, RevisionState, ThumbnailType};
+use crate::node::{FileThumbnail, Node, NodeKind, RevisionState, Thumbnail, ThumbnailType};
 use crate::revision::{
     BlockTargets, MAX_CONCURRENT_BLOCK_DOWNLOADS, RevisionReader, decrypt_block_blocking,
 };
@@ -1369,6 +1372,282 @@ fn group_by_volume(uids: &[NodeUid]) -> Vec<(VolumeId, Vec<LinkId>)> {
             (volume_id, link_ids)
         })
         .collect()
+}
+
+/// Writing through an editable link, as an anonymous visitor.
+///
+/// Ported from the TypeScript SDK's `ProtonDrivePublicLinkClient`
+/// (`createFolder`, `renameNode`, `getFileUploader`,
+/// `getFileRevisionUploader`, `deleteNodes`) over the `drive/unauth/`
+/// endpoints. A visitor has no address, so, as TS `getNodeSigningKeys` does
+/// in an anonymous context, names and passphrases are signed with the parent
+/// folder's node key, content with the file's own node key, and every
+/// signature email is `null`. Each call needs a link that grants
+/// [`MemberRole::Editor`].
+///
+/// Writes are not retried on an expired session: re-sending one could apply
+/// it twice. A long session renews on its next read.
+impl ProtonDrivePublicLinkClient {
+    /// Create a folder named `name` under `parent_uid`.
+    pub async fn create_folder(&self, parent_uid: &NodeUid, name: &str) -> Result<NodeUid> {
+        self.require_editor()?;
+        validate_node_name(name)?;
+        let (parent_key, parent_hash_key) = self.folder_keys(parent_uid).await?;
+        let node = generate_node_key()?;
+        let request = FolderCreationRequest {
+            name: parent_key.encrypt_and_sign(&parent_key, name.as_bytes(), true, false)?,
+            name_hash: hex::encode(hmac_sha256(&parent_hash_key, name.as_bytes())),
+            parent_link_id: parent_uid.link_id.clone(),
+            passphrase: parent_key.encrypt(&node.passphrase)?,
+            passphrase_signature: parent_key.sign_detached(&node.passphrase)?,
+            node_hash_key: generate_node_hash_key(&node.key)?,
+            key: node.locked_armored,
+            signature_email: None,
+            extended_attributes: None,
+        };
+        let path = format!("v2/volumes/{}/folders", parent_uid.volume_id);
+        let created: FolderCreationResponse = self.transport.http().post(&path, &request).await?;
+        Ok(NodeUid::new(
+            parent_uid.volume_id.clone(),
+            created.folder.link_id,
+        ))
+    }
+
+    /// Rename `uid` to `new_name`. The name keeps its session key, so the
+    /// link's owner and the share's members still read it. The shared root
+    /// cannot be renamed through its link.
+    pub async fn rename_node(&self, uid: &NodeUid, new_name: &str) -> Result<()> {
+        self.require_editor()?;
+        validate_node_name(new_name)?;
+        let details = self.link_details(uid).await?;
+        let link = &details.link;
+        if link.id == self.root_uid.link_id {
+            return Err(ProtonError::invalid_operation(
+                "the shared node of a public link cannot be renamed through it",
+            ));
+        }
+        let parent_id = link
+            .parent_id
+            .clone()
+            .ok_or_else(|| ProtonError::invalid_operation("the node has no parent"))?;
+        let parent_uid = NodeUid::new(uid.volume_id.clone(), parent_id);
+        let (parent_key, parent_hash_key) = self.folder_keys(&parent_uid).await?;
+        let original_hash = match &link.name_hash {
+            Some(hash) => hash.clone(),
+            None => hex::encode(hmac_sha256(
+                &parent_hash_key,
+                &parent_key.decrypt_armored_message(&link.name)?,
+            )),
+        };
+        let request = RenameLinkRequest {
+            name: reencrypt_name(
+                &parent_key,
+                &link.name,
+                &parent_key,
+                &parent_key,
+                new_name.as_bytes(),
+            )?,
+            name_hash: hex::encode(hmac_sha256(&parent_hash_key, new_name.as_bytes())),
+            name_signature_email: None,
+            media_type: file_properties(&details).map(|file| file.media_type.clone()),
+            original_hash,
+        };
+        let path = format!("v2/volumes/{}/links/{}/rename", uid.volume_id, uid.link_id);
+        let _: proton_sdk::api::ApiResponse = self.transport.http().put(&path, &request).await?;
+        Ok(())
+    }
+
+    /// Upload `contents` as a new file `name` under `parent_uid`.
+    pub async fn upload_file(
+        &self,
+        parent_uid: &NodeUid,
+        name: &str,
+        media_type: &str,
+        contents: &[u8],
+    ) -> Result<NodeUid> {
+        self.upload_file_from(
+            parent_uid,
+            name,
+            media_type,
+            std::io::Cursor::new(contents),
+            contents.len() as i64,
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// Streaming form of [`upload_file`](Self::upload_file): the plaintext
+    /// is read block by block from `reader`. `intended_size` is the size hint
+    /// for the draft; `thumbnails` are attached to the revision.
+    pub async fn upload_file_from<R: std::io::Read + Send>(
+        &self,
+        parent_uid: &NodeUid,
+        name: &str,
+        media_type: &str,
+        reader: R,
+        intended_size: i64,
+        thumbnails: Vec<Thumbnail>,
+    ) -> Result<NodeUid> {
+        self.require_editor()?;
+        validate_node_name(name)?;
+        let (parent_key, parent_hash_key) = self.folder_keys(parent_uid).await?;
+        let node = generate_node_key()?;
+        let content_key = ContentKey::generate();
+        let http = self.transport.http();
+        let request = FileCreationRequest {
+            name: parent_key.encrypt_and_sign(&parent_key, name.as_bytes(), true, false)?,
+            name_hash: hex::encode(hmac_sha256(&parent_hash_key, name.as_bytes())),
+            parent_link_id: parent_uid.link_id.clone(),
+            passphrase: parent_key.encrypt(&node.passphrase)?,
+            passphrase_signature: parent_key.sign_detached(&node.passphrase)?,
+            key: node.locked_armored.clone(),
+            media_type: media_type.to_owned(),
+            content_key_packet: BASE64.encode(content_key.to_packet(&node.key)?),
+            content_key_signature: node.key.sign_detached(&content_key.export()?)?,
+            signature_address: None,
+            client_uid: Some(http.session_id().to_string()),
+            intended_upload_size: intended_size,
+        };
+        let path = format!("v2/volumes/{}/files", parent_uid.volume_id);
+        let created: FileCreationResponse = http.post(&path, &request).await?;
+        let draft = RevisionDraft {
+            volume_id: parent_uid.volume_id.clone(),
+            link_id: created.file.link_id,
+            revision_id: created.file.revision_id,
+            node_key: node.key.clone(),
+            content_key,
+            address_id: None,
+            email: None,
+            signing_key: node.key,
+            parent_hash_key,
+        };
+        let file_uid = NodeUid::new(draft.volume_id.clone(), draft.link_id.clone());
+        if let Err(error) = self.write_and_seal(&draft, reader, thumbnails).await {
+            // A draft holds no content; leave nothing half-made behind.
+            let body = MultipleLinksRequest {
+                link_ids: std::slice::from_ref(&draft.link_id),
+            };
+            let path = format!("v2/volumes/{}/delete_multiple", draft.volume_id);
+            if let Err(cleanup) = http.post::<_, AggregateLinksResponse>(&path, &body).await {
+                tracing::warn!(error = %cleanup, "could not delete an abandoned public link draft");
+            }
+            return Err(error);
+        }
+        Ok(file_uid)
+    }
+
+    /// Upload `contents` as a new revision of the file `file_uid`.
+    pub async fn upload_new_revision(&self, file_uid: &NodeUid, contents: &[u8]) -> Result<()> {
+        self.require_editor()?;
+        let details = self.link_details(file_uid).await?;
+        let file = file_properties(&details).ok_or_else(|| {
+            ProtonError::invalid_operation(format!("node {file_uid} is not a file"))
+        })?;
+        let current_revision_id = file
+            .active_revision
+            .as_ref()
+            .map(|revision| revision.id.clone())
+            .ok_or_else(|| ProtonError::invalid_operation("the file has no active revision"))?;
+        let node_key = self.node_key(file_uid).await?;
+        let content_key = self.content_key(&details, &node_key)?;
+        let http = self.transport.http();
+        let request = RevisionCreationRequest {
+            current_revision_id,
+            client_uid: Some(http.session_id().to_string()),
+            intended_upload_size: contents.len() as i64,
+        };
+        let path = format!(
+            "v2/volumes/{}/files/{}/revisions",
+            file_uid.volume_id, file_uid.link_id
+        );
+        let created: RevisionCreationResponse = http.post(&path, &request).await?;
+        let draft = RevisionDraft {
+            volume_id: file_uid.volume_id.clone(),
+            link_id: file_uid.link_id.clone(),
+            revision_id: created.revision.revision_id,
+            node_key: node_key.clone(),
+            content_key,
+            address_id: None,
+            email: None,
+            signing_key: node_key,
+            parent_hash_key: Vec::new(),
+        };
+        if let Err(error) = self
+            .write_and_seal(&draft, std::io::Cursor::new(contents), Vec::new())
+            .await
+        {
+            let path = format!(
+                "v2/volumes/{}/files/{}/revisions/{}",
+                draft.volume_id, draft.link_id, draft.revision_id
+            );
+            if let Err(cleanup) = http.delete::<proton_sdk::api::ApiResponse>(&path).await {
+                tracing::warn!(error = %cleanup, "could not delete an abandoned public link revision");
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Delete nodes this visitor created, skipping the trash
+    /// (`POST v2/volumes/{vid}/remove-mine`). The server allows it only for
+    /// nodes made in this session, within the last hour, and for folders
+    /// only when empty. Returns one outcome per node the server reported on.
+    pub async fn delete_nodes(&self, uids: &[NodeUid]) -> Result<Vec<(NodeUid, Result<()>)>> {
+        self.require_editor()?;
+        let http = self.transport.http();
+        let mut outcomes = Vec::with_capacity(uids.len());
+        for (volume_id, link_ids) in group_by_volume(uids) {
+            for chunk in link_ids.chunks(MAX_BATCH_COUNT) {
+                let path = format!("v2/volumes/{volume_id}/remove-mine");
+                let response: AggregateLinksResponse = http
+                    .post(&path, &MultipleLinksRequest { link_ids: chunk })
+                    .await?;
+                outcomes.extend(
+                    aggregate_outcomes(response)
+                        .into_iter()
+                        .map(|(link_id, outcome)| {
+                            (NodeUid::new(volume_id.clone(), link_id), outcome)
+                        }),
+                );
+            }
+        }
+        Ok(outcomes)
+    }
+
+    fn require_editor(&self) -> Result<()> {
+        if self.public_role == MemberRole::Editor {
+            Ok(())
+        } else {
+            Err(ProtonError::invalid_operation(
+                "this public link does not allow changes",
+            ))
+        }
+    }
+
+    /// A folder's node key and the key its children's names are hashed with.
+    async fn folder_keys(&self, uid: &NodeUid) -> Result<(PrivateKey, Vec<u8>)> {
+        let key = self.node_key(uid).await?;
+        let details = self.link_details(uid).await?;
+        let folder = details
+            .folder_properties()
+            .ok_or_else(|| ProtonError::invalid_operation("the parent node is not a folder"))?;
+        let hash_key = key.decrypt_armored_message(folder.hash_key)?;
+        Ok((key, hash_key))
+    }
+
+    async fn write_and_seal<R: std::io::Read + Send>(
+        &self,
+        draft: &RevisionDraft,
+        reader: R,
+        thumbnails: Vec<Thumbnail>,
+    ) -> Result<()> {
+        let pipeline = BlockPipeline {
+            http: self.transport.http(),
+            block_slots: self.transport.block_slots(),
+        };
+        let written = pipeline.write_blocks(draft, reader, thumbnails).await?;
+        pipeline.seal(draft, &written, None, None, None).await
+    }
 }
 
 #[cfg(test)]
