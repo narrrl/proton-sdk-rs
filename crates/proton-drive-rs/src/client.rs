@@ -56,17 +56,18 @@ use crate::dtos::{
     CreateBookmarkRequest, CreatePublicLinkRequest, CreatePublicLinkResponse, CreateShareRequest,
     CreateShareResponse, DeviceCreationDeviceDto, DeviceCreationLinkDto, DeviceCreationRequest,
     DeviceCreationResponse, DeviceCreationShareDto, DeviceListResponse, DeviceUpdateRequest,
-    DeviceUpdateShareDto, ExtendedAttributes, ExternalInvitationDto, ExternalInvitationResponseDto,
-    ExternalInvitationsResponse, FileContentDigests, FileCreationRequest, FileCreationResponse,
-    FindPhotoDuplicatesRequest, FindPhotoDuplicatesResponse, FolderChildrenResponse,
-    FolderCreationRequest, FolderCreationResponse, FolderSizeResponse, InvitationDetailsResponse,
-    InvitationsListResponse, InviteEmailDetailsDto, InviteExternalUserRequest,
-    InviteExternalUserResponse, InviteProtonUserInvitationDto, InviteProtonUserRequest,
-    InviteProtonUserResponse, LatestVolumeEventResponse, LinkDetailsDto, LinkDetailsRequest,
-    LinkDetailsResponse, LinkDto, LinkType, LocationExtendedAttributes, ModulusResponse,
-    MoveLinkRequest, MoveMultipleLinksItem, MoveMultipleLinksRequest, MultipleLinksRequest,
-    MyFilesShareResponse, NodeNameAvailabilityRequest, NodeNameAvailabilityResponse,
-    PhotoTagsRequest, PhotosAttributesDto, PhotosVolumeCreationRequest, PhotosVolumeLinkCreation,
+    DeviceUpdateShareDto, EditorsCanShareRequest, ExtendedAttributes, ExternalInvitationDto,
+    ExternalInvitationResponseDto, ExternalInvitationsResponse, FileContentDigests,
+    FileCreationRequest, FileCreationResponse, FindPhotoDuplicatesRequest,
+    FindPhotoDuplicatesResponse, FolderChildrenResponse, FolderCreationRequest,
+    FolderCreationResponse, FolderSizeResponse, InvitationDetailsResponse, InvitationsListResponse,
+    InviteEmailDetailsDto, InviteExternalUserRequest, InviteExternalUserResponse,
+    InviteProtonUserInvitationDto, InviteProtonUserRequest, InviteProtonUserResponse,
+    LatestVolumeEventResponse, LinkDetailsDto, LinkDetailsRequest, LinkDetailsResponse, LinkDto,
+    LinkType, LocationExtendedAttributes, ModulusResponse, MoveLinkRequest, MoveMultipleLinksItem,
+    MoveMultipleLinksRequest, MultipleLinksRequest, MyFilesShareResponse,
+    NodeNameAvailabilityRequest, NodeNameAvailabilityResponse, PhotoTagsRequest,
+    PhotosAttributesDto, PhotosVolumeCreationRequest, PhotosVolumeLinkCreation,
     PhotosVolumeShareCreation, PublicLinkSettingsDto, RemovePhotosFromAlbumRequest,
     RenameLinkRequest, ReportRecentlyAccessedItem, ReportRecentlyAccessedRequest, RevisionConflict,
     RevisionCreationRequest, RevisionCreationResponse, RevisionDto, RevisionListItemDto,
@@ -4279,8 +4280,55 @@ impl ProtonDriveClient {
             created.push(invitation_from_dto(&share_id, response.invitation));
         }
 
+        self.forget_shared_node(uid).await;
         timer.success();
         Ok(created)
+    }
+
+    /// Stop sharing a node: delete its standard share together with every
+    /// member, invitation and public link on it
+    /// (`DELETE shares/{sid}?Force=1`).
+    ///
+    /// Ported from the TypeScript SDK's `unshareNode` without settings. Does
+    /// nothing when the node is not shared.
+    pub async fn unshare_node(&self, uid: &NodeUid) -> Result<()> {
+        let mut timer = self.telemetry.start("unshare_node");
+        if let Some(share_id) = self.node_share_id(uid).await? {
+            let path = format!("shares/{share_id}?Force=1");
+            let _: proton_sdk::api::ApiResponse = self.http.delete(&path).await?;
+            self.forget_shared_node(uid).await;
+        }
+        timer.success();
+        Ok(())
+    }
+
+    /// Whether editors of the share on a node may share it on, or `None`
+    /// when the node is not shared (`GET shares/{sid}`).
+    pub async fn editors_can_share(&self, uid: &NodeUid) -> Result<Option<bool>> {
+        let Some(share_id) = self.node_share_id(uid).await? else {
+            return Ok(None);
+        };
+        let response: ShareResponse = self.http.get(&format!("shares/{share_id}")).await?;
+        Ok(Some(response.editors_can_share))
+    }
+
+    /// Let editors of the share on a node invite others and manage its public
+    /// link, or stop them (`PUT shares/{sid}/editors-can-share`).
+    ///
+    /// Ported from the TypeScript SDK's `shareNode` `editorsCanShare` setting.
+    /// Only the owner and admins may change it. Errors when the node is not
+    /// shared.
+    pub async fn set_editors_can_share(&self, uid: &NodeUid, value: bool) -> Result<()> {
+        let share_id = self
+            .node_share_id(uid)
+            .await?
+            .ok_or_else(|| ProtonError::invalid_operation("the node is not shared"))?;
+        let path = format!("shares/{share_id}/editors-can-share");
+        let _: proton_sdk::api::ApiResponse = self
+            .http
+            .put(&path, &EditorsCanShareRequest { value })
+            .await?;
+        Ok(())
     }
 
     /// List the members (accepted invitations) of the share on a node.
@@ -4410,6 +4458,7 @@ impl ProtonDriveClient {
         let path = format!("shares/{share_id}/urls");
         let response: CreatePublicLinkResponse = self.http.post(&path, &request).await?;
 
+        self.forget_shared_node(uid).await;
         timer.success();
         Ok(PublicLink {
             share_id,
@@ -5284,6 +5333,14 @@ impl ProtonDriveClient {
 
     /// `DELETE v2/shares/{sid}/members/{mid}` — drop a membership from a share.
     /// C# `SharesApiClient.RemoveMemberAsync`.
+    /// Drop a node from the entity cache after its sharing changed, so the
+    /// next read sees the new `is_shared`. TS `notifyNodeChanged`.
+    async fn forget_shared_node(&self, uid: &NodeUid) {
+        if let Err(error) = self.entities.remove_node(uid).await {
+            tracing::warn!(%error, "could not drop the cached node after a sharing change");
+        }
+    }
+
     async fn remove_share_member(
         &self,
         share_id: &ShareId,

@@ -11,6 +11,16 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ### Added
 
+- **Unsharing a node.** `ProtonDriveClient::unshare_node` deletes the
+  node's standard share with its members, invitations and public link
+  (`DELETE shares/{sid}?Force=1`), as the TS SDK's `unshareNode` without
+  settings does.
+- **Editors who may share.** `ProtonDriveClient::editors_can_share` reads
+  and `set_editors_can_share` changes whether editors of a node's share may
+  invite others and manage its public link
+  (`PUT shares/{sid}/editors-can-share`), the TS SDK's `editorsCanShare`
+  setting.
+
 - **The SDK creates the photos volume.** `upload_photo` and the new
   `ProtonPhotosClient::get_or_create_photos_root` create the account's
   photos volume (`POST photos/volumes`) when it has none, as C#
@@ -36,6 +46,11 @@ This file starts after 0.9.2; earlier changes are in the git history.
   only. Links answered with a `PublicUrl` keep the server's URL.
 
 ### Fixed
+
+- **A node reads as shared right after it is shared.** `share_node`,
+  `unshare_node` and `create_public_link` drop the node from the entity
+  cache, as the TS SDK's `notifyNodeChanged` does; a node read before it was
+  shared kept `is_shared: false` until the cache let it go.
 
 - **Members can open photos in an album another user shares.** A shared album
   is parentless on its owner's photos volume and wrapped to the member's

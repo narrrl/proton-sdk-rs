@@ -1691,6 +1691,14 @@ pub struct ShareResponse {
     pub volume_id: VolumeId,
     #[serde(rename = "LinkID")]
     pub root_link_id: LinkId,
+    /// Whether editors of a standard share may share it on.
+    /// `driveTypes.ts` `GetShareResponseDto.EditorsCanShare`.
+    #[serde(
+        rename = "EditorsCanShare",
+        default,
+        deserialize_with = "null_as_default"
+    )]
+    pub editors_can_share: bool,
 }
 
 /// `GET v2/sharedwithme` — one page of the items other users share with us.
@@ -2313,6 +2321,14 @@ pub struct ShareMemberDto {
     pub permissions: Option<i32>,
     #[serde(rename = "CreateTime", default, deserialize_with = "null_as_default")]
     pub create_time: i64,
+}
+
+/// `PUT shares/{shareID}/editors-can-share`.
+/// `driveTypes.ts` `UpdateShareEditorsCanShareRequestDto`.
+#[derive(Debug, Serialize)]
+pub struct EditorsCanShareRequest {
+    #[serde(rename = "Value")]
+    pub value: bool,
 }
 
 /// `PUT v2/shares/{shareID}/members/{memberID}` and the invitation equivalent.
