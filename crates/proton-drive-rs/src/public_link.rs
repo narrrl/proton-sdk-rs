@@ -42,7 +42,7 @@ use tokio::sync::Semaphore;
 use proton_sdk::config::ProtonClientConfiguration;
 use proton_sdk::crypto::{
     ContentKey, DEFAULT_BIT_LENGTH, PrivateKey, decrypt_armored_with_password,
-    derive_key_passphrase, generate_proofs,
+    derive_key_passphrase, generate_proofs_trusting,
 };
 use proton_sdk::error::{ProtonError, Result};
 use proton_sdk::http::{
@@ -152,14 +152,16 @@ impl Credentials {
         let url_password_salt = decode_base64(&info.url_password_salt, "UrlPasswordSalt")?;
         let modulus = info.modulus.clone();
         let server_ephemeral = decode_base64(&info.server_ephemeral, "ServerEphemeral")?;
+        let trusted_keys = self.config.trusted_modulus_keys.clone();
         let proofs = blocking(move || {
-            Ok(generate_proofs(
+            Ok(generate_proofs_trusting(
                 version,
                 password.as_bytes(),
                 &url_password_salt,
                 &modulus,
                 &server_ephemeral,
                 DEFAULT_BIT_LENGTH,
+                &trusted_keys,
             )?)
         })
         .await?;

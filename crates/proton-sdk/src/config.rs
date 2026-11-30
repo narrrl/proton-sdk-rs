@@ -101,6 +101,16 @@ pub struct ProtonClientConfiguration {
     /// the (short) API timeout. See [`DEFAULT_STORAGE_TIMEOUT`].
     pub storage_timeout: Duration,
     pub retry_policy: RetryPolicy,
+    /// Root certificates to trust beyond the bundled web PKI roots, each a
+    /// PEM document holding one or more certificates. For a server behind a
+    /// private certificate authority, such as a self-hosted instance on a
+    /// home network. Empty by default.
+    pub extra_root_certificates: Vec<Vec<u8>>,
+    /// Armored public keys whose signature on the SRP modulus is trusted
+    /// besides Proton's own. Sign-in and public links check the modulus the
+    /// server sends against them; a server with its own modulus signs it
+    /// with one of these. Empty by default.
+    pub trusted_modulus_keys: Vec<String>,
 }
 
 impl ProtonClientConfiguration {
@@ -114,6 +124,8 @@ impl ProtonClientConfiguration {
             request_timeout: DEFAULT_TIMEOUT,
             storage_timeout: DEFAULT_STORAGE_TIMEOUT,
             retry_policy: RetryPolicy::default(),
+            extra_root_certificates: Vec::new(),
+            trusted_modulus_keys: Vec::new(),
         }
     }
 
@@ -139,6 +151,23 @@ impl ProtonClientConfiguration {
 
     pub fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
         self.retry_policy = retry_policy;
+        self
+    }
+
+    /// Also trust the root certificates in `pem`, a PEM document holding one
+    /// or more certificates, on top of the bundled web PKI roots. Call it once
+    /// per document. A document that does not parse fails the first client
+    /// built from this configuration.
+    pub fn with_extra_root_certificate(mut self, pem: impl Into<Vec<u8>>) -> Self {
+        self.extra_root_certificates.push(pem.into());
+        self
+    }
+
+    /// Also trust an SRP modulus signed by `armored_public_key`, besides one
+    /// signed by Proton's key. Proton's servers never need it; a self-hosted
+    /// server that generates its own modulus does.
+    pub fn with_trusted_modulus_key(mut self, armored_public_key: impl Into<String>) -> Self {
+        self.trusted_modulus_keys.push(armored_public_key.into());
         self
     }
 }

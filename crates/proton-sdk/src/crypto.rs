@@ -26,7 +26,10 @@ pub use encrypt::{
 pub use errors::CryptoError;
 pub use keys::{PrivateKey, decrypt_armored_with_keys, key_ids};
 pub use messages::{decrypt_armored_with_password, recipients};
-pub use srp::{DEFAULT_BIT_LENGTH, SrpProofs, SrpVerifier, generate_proofs, generate_verifier};
+pub use srp::{
+    DEFAULT_BIT_LENGTH, SrpProofs, SrpVerifier, generate_proofs, generate_proofs_trusting,
+    generate_verifier, generate_verifier_trusting,
+};
 pub use time::note_server_date;
 pub use verify::{
     PublicKey, VerificationKeyRing, VerificationStatus, verify_detached,

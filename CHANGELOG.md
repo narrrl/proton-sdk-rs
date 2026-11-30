@@ -7,6 +7,58 @@ commits a change ports are recorded in [UPSTREAM_SYNC.md](UPSTREAM_SYNC.md).
 
 This file starts after 0.9.2; earlier changes are in the git history.
 
+## [Unreleased]
+
+### Added
+
+- **The SDK creates the photos volume.** `upload_photo` and the new
+  `ProtonPhotosClient::get_or_create_photos_root` create the account's
+  photos volume (`POST photos/volumes`) when it has none, as C#
+  `GetOrCreatePhotosFolderAsync` does, so an account used only through the
+  SDK gets one. `get_photos_root` stays read-only.
+- **A server can sign its own SRP modulus.**
+  `ProtonClientConfiguration::with_trusted_modulus_key` trusts a modulus
+  signed by another key besides Proton's, for sign-in, opening public links
+  and creating them. `crypto::generate_proofs_trusting` and
+  `generate_verifier_trusting` take the extra keys; the existing functions
+  trust Proton's key alone, as before.
+- **Extra root certificates.**
+  `ProtonClientConfiguration::with_extra_root_certificate` trusts the PEM
+  certificates it is given on top of the bundled web PKI roots, for a server
+  behind a private certificate authority. A document with no certificate in
+  it fails the client build.
+- `ApiHttpClient::config` returns the configuration a client was built from.
+- **Public link URLs can point at another host.**
+  `ProtonDriveClient::with_public_link_base` sets the origin the client builds
+  public link URLs on; it defaults to `DEFAULT_PUBLIC_LINK_BASE`
+  (`https://drive.proton.me`). Only URLs the client rebuilds itself use it,
+  which today means `list_bookmarks`: the API answers bookmarks with a token
+  only. Links answered with a `PublicUrl` keep the server's URL.
+
+### Fixed
+
+- **Members can open photos in an album another user shares.** A shared album
+  is parentless on its owner's photos volume and wrapped to the member's
+  share, but the photos path opened every parentless node with the caller's
+  own Photos share key and failed with `failed to decrypt: missing key`. The
+  `v2/sharedwithme` share index now records albums and photos too, and the
+  photos path looks a parentless node up there before falling back to the
+  Photos share. Downloading, copying and saving such photos now works.
+- **Renaming or moving a shared node no longer breaks its name for
+  members.** `rename_node` and moves encrypted the new name under a fresh
+  session key, while the share's `NameKeyPacket` still held the old one, so a
+  member's `get_node` failed with "Modification Detection Code error". The
+  name is now encrypted under its current session key, as the TypeScript SDK
+  does.
+- **A write that timed out is no longer sent again.** A timeout, or a `504`
+  from a gateway, can come after the server acted on the request. Repeating
+  it then met the first attempt's result: creating a folder whose answer was
+  slow failed with `AlreadyExists` for the folder the first attempt made.
+  Writes are now retried only when they were not acted on (a failed
+  connection, `408`, `429`, `502`, `503`); the caller sees the timeout
+  instead. Reads keep retrying, and block uploads, which can be repeated
+  safely, keep retrying on a timeout.
+
 ## [0.12.11] — 2026-11-29
 
 ### Changed
