@@ -50,6 +50,14 @@ This file starts after 0.9.2; earlier changes are in the git history.
   member's `get_node` failed with "Modification Detection Code error". The
   name is now encrypted under its current session key, as the TypeScript SDK
   does.
+- **A write that timed out is no longer sent again.** A timeout, or a `504`
+  from a gateway, can come after the server acted on the request. Repeating
+  it then met the first attempt's result: creating a folder whose answer was
+  slow failed with `AlreadyExists` for the folder the first attempt made.
+  Writes are now retried only when they were not acted on (a failed
+  connection, `408`, `429`, `502`, `503`); the caller sees the timeout
+  instead. Reads keep retrying, and block uploads, which can be repeated
+  safely, keep retrying on a timeout.
 
 ## [0.12.11] — 2026-11-29
 
