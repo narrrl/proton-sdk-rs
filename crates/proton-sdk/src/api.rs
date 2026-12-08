@@ -32,8 +32,8 @@ impl ApiResponse {
 ///
 /// The server is not refusing the request outright: it is asking the user to
 /// prove they are human and then send the same request again, carrying the
-/// resulting token. Completing the challenge means loading Proton's hosted
-/// verification page (see [`Self::verification_url`]) and letting the user solve
+/// resulting token. Completing the challenge means loading the server's hosted
+/// verification page (see [`Self::verification_url_for`]) and letting the user solve
 /// it; that page hands back a token which becomes a
 /// [`HumanVerificationCredential`].
 #[derive(Debug, Clone, Deserialize)]
@@ -56,14 +56,36 @@ impl HumanVerification {
         self.methods.iter().any(|m| m == "captcha")
     }
 
-    /// The hosted verification page to present to the user.
+    /// Proton's hosted verification page for this challenge.
+    ///
+    /// Only right when the challenge came from Proton: prefer
+    /// [`verification_url_for`](Self::verification_url_for), which refuses to
+    /// hand another server's token to Proton.
     ///
     /// `embed=1` asks the page for the embedded presentation (no Proton chrome),
     /// which is what a webview wants; the page reports completion by posting a
     /// message back to its host rather than redirecting.
     pub fn verification_url(&self) -> String {
+        self.url_at(crate::config::DEFAULT_VERIFICATION_BASE)
+    }
+
+    /// The verification page for this challenge on the server `config` talks
+    /// to (see [`ProtonClientConfiguration::verification_base`]), or `None`
+    /// when that server has no page this client knows: the caller should then
+    /// say the server asked for a verification it cannot complete.
+    ///
+    /// [`ProtonClientConfiguration::verification_base`]: crate::config::ProtonClientConfiguration::verification_base
+    pub fn verification_url_for(
+        &self,
+        config: &crate::config::ProtonClientConfiguration,
+    ) -> Option<String> {
+        config.verification_base().map(|base| self.url_at(base))
+    }
+
+    fn url_at(&self, base: &str) -> String {
+        let separator = if base.contains('?') { '&' } else { '?' };
         format!(
-            "https://verify.proton.me/?embed=1&methods={}&token={}",
+            "{base}{separator}embed=1&methods={}&token={}",
             self.methods.join(","),
             urlencoding_minimal(&self.token),
         )
@@ -350,6 +372,37 @@ mod tests {
         let url = hv.verification_url();
         assert!(url.contains("token=a%2Bb%2Fc%3Dd"), "{url}");
         assert!(url.contains("methods=captcha"), "{url}");
+    }
+
+    /// Another server's challenge token must never reach Proton's page; it
+    /// goes to that server's own page when one is configured.
+    #[test]
+    fn verification_goes_to_proton_only_for_proton() {
+        use crate::config::ProtonClientConfiguration;
+        let hv = HumanVerification {
+            token: "t".to_owned(),
+            methods: vec!["captcha".to_owned()],
+        };
+        let proton = ProtonClientConfiguration::new("external-drive-test@1.0.0-stable");
+        assert_eq!(
+            hv.verification_url_for(&proton).as_deref(),
+            Some(hv.verification_url().as_str())
+        );
+        assert_eq!(
+            hv.verification_url(),
+            "https://verify.proton.me/?embed=1&methods=captcha&token=t"
+        );
+
+        let other = proton
+            .clone()
+            .with_base_url("https://drive.example.org/api/");
+        assert_eq!(hv.verification_url_for(&other), None);
+
+        let own_page = other.with_verification_base("https://drive.example.org/verify?lang=en");
+        assert_eq!(
+            hv.verification_url_for(&own_page).as_deref(),
+            Some("https://drive.example.org/verify?lang=en&embed=1&methods=captcha&token=t")
+        );
     }
 
     #[test]

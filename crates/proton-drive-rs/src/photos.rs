@@ -20,10 +20,12 @@ use proton_sdk::session::ProtonApiSession;
 
 use crate::ModificationTime;
 use crate::client::ProtonDriveClient;
+use crate::dtos::ShareTargetType;
 use crate::events::{DriveEvent, DriveEventScopeId};
 use crate::node::{
     FileThumbnail, Node, PhotoLocation, RecentlyAccessedReportItem, Thumbnail, ThumbnailType,
 };
+use crate::sharing::IncomingInvitation;
 
 /// One photos-timeline entry: a photo node and its capture time (epoch
 /// seconds). C# `PhotosTimelineItem(NodeUid Uid, DateTime CaptureTime)`.
@@ -433,6 +435,38 @@ impl ProtonPhotosClient {
     /// `v2/sharedwithme` to the Photo/Album target types).
     pub async fn enumerate_shared_with_me_node_uids(&self) -> Result<Vec<NodeUid>> {
         self.drive.enumerate_photos_shared_with_me_node_uids().await
+    }
+
+    /// Album and photo invitations addressed to the current user, pending
+    /// accept or reject — the photos counterpart of
+    /// [`ProtonDriveClient::list_incoming_invitations`] (JS
+    /// `ProtonDrivePhotosClient.iterateInvitations`, Album + Photo target types).
+    pub async fn list_incoming_invitations(&self) -> Result<Vec<IncomingInvitation>> {
+        self.drive
+            .incoming_invitations_of(ShareTargetType::is_photos_item)
+            .await
+    }
+
+    /// The album or photo invitations that grant access to `uid`, directly or
+    /// through the album holding it. See
+    /// [`ProtonDriveClient::list_incoming_invitations_for`].
+    pub async fn list_incoming_invitations_for(
+        &self,
+        uid: &NodeUid,
+    ) -> Result<Vec<IncomingInvitation>> {
+        self.drive
+            .node_invitations_of(uid, ShareTargetType::is_photos_item)
+            .await
+    }
+
+    /// Accept an album or photo invitation (JS `ProtonDrivePhotosClient.acceptInvitation`).
+    pub async fn accept_invitation(&self, invitation_id: &str) -> Result<()> {
+        self.drive.accept_invitation(invitation_id).await
+    }
+
+    /// Reject an album or photo invitation (JS `ProtonDrivePhotosClient.rejectInvitation`).
+    pub async fn reject_invitation(&self, invitation_id: &str) -> Result<()> {
+        self.drive.reject_invitation(invitation_id).await
     }
 
     /// The albums shared with us, as [`NodeUid`]s, from the dedicated

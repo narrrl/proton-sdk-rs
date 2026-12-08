@@ -9,6 +9,41 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+## [0.15.0] — 2026-12-08
+
+### Added
+
+- **Human verification stays with its server.**
+  `HumanVerification::verification_url_for(&config)` gives the verification
+  page for the server the configuration talks to, and `None` when that is not
+  Proton and no `ProtonClientConfiguration::with_verification_base` is set, so
+  another server's challenge token is never handed to `verify.proton.me`.
+  `verification_url()` stays and is Proton's page. New
+  `ProtonClientConfiguration::is_proton_server`, `config::is_proton_url` and
+  `with_refresh_redirect_uri`.
+- **Invitations for one item.** `ProtonDriveClient::list_incoming_invitations_for(uid)`
+  lists the pending invitations that grant the current user access to a
+  node, to it or to one of its ancestor folders (`GET v2/user-link-access`),
+  as the TS SDK's `iterateInvitations(nodeUid)` does. Each invitation's
+  `node_uid` is the shared node, which can be an ancestor of `uid`.
+- **Photos invitations.** `ProtonPhotosClient` gains
+  `list_incoming_invitations`, `list_incoming_invitations_for`,
+  `accept_invitation` and `reject_invitation` for album and photo shares
+  (TS `ProtonDrivePhotosClient.iterateInvitations` and friends).
+
+### Changed
+
+- **Sign-in messages name the server, not Proton.** `LoginError`'s human
+  verification and security-key texts no longer say "Proton", since they also
+  come from other servers speaking the Proton Drive API. `Blocked` keeps its
+  Proton wording: only Proton sends that code.
+- **`ProtonDriveClient::list_incoming_invitations` lists Drive items only.**
+  It now sends `ShareTargetTypes[]` for folders, files and vendor items and
+  drops any other type it gets back, as the TS SDK does; album and photo
+  invitations moved to `ProtonPhotosClient::list_incoming_invitations`.
+
+## [0.14.0] — 2026-12-01
+
 ### Added
 
 - **Unsharing a node.** `ProtonDriveClient::unshare_node` deletes the
@@ -27,6 +62,18 @@ This file starts after 0.9.2; earlier changes are in the git history.
   request. Visitors sign as the TS SDK's anonymous users do: names and
   passphrases with the parent's node key, content, manifest and extended
   attributes with the file's own, and every signer email or address null.
+
+### Fixed
+
+- **A node reads as shared right after it is shared.** `share_node`,
+  `unshare_node` and `create_public_link` drop the node from the entity
+  cache, as the TS SDK's `notifyNodeChanged` does; a node read before it was
+  shared kept `is_shared: false` until the cache let it go.
+
+## [0.13.0] — 2026-11-30
+
+### Added
+
 - **The SDK creates the photos volume.** `upload_photo` and the new
   `ProtonPhotosClient::get_or_create_photos_root` create the account's
   photos volume (`POST photos/volumes`) when it has none, as C#
@@ -52,11 +99,6 @@ This file starts after 0.9.2; earlier changes are in the git history.
   only. Links answered with a `PublicUrl` keep the server's URL.
 
 ### Fixed
-
-- **A node reads as shared right after it is shared.** `share_node`,
-  `unshare_node` and `create_public_link` drop the node from the entity
-  cache, as the TS SDK's `notifyNodeChanged` does; a node read before it was
-  shared kept `is_shared: false` until the cache let it go.
 
 - **Members can open photos in an album another user shares.** A shared album
   is parentless on its owner's photos volume and wrapped to the member's
