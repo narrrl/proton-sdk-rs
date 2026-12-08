@@ -43,18 +43,19 @@ use crate::session::{PasswordMode, ProtonApiSession, ResumeParameters};
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum LoginError {
-    /// Proton wants a CAPTCHA solved first. Show
-    /// [`HumanVerification::verification_url`], then call [`begin`] again with
+    /// The server wants a CAPTCHA solved first. Show
+    /// [`HumanVerification::verification_url_for`] (when it is `None`, the
+    /// server has no page this client knows), then call [`begin`] again with
     /// the token (see [`HumanVerification::token_from_message`]). Only CAPTCHA
     /// gates land here; one that wants an e-mail or SMS code is
     /// [`LoginError::Rejected`].
-    #[error("Proton asks to confirm this sign-in is made by a person")]
+    #[error("The server asks to confirm this sign-in is made by a person")]
     HumanVerification(Box<HumanVerification>),
     /// The account's only second factor is a security key, which needs
     /// WebAuthn. The half-made session has been ended.
     #[error(
         "This account's only second factor is a security key, which this app cannot use yet. \
-         Add an authenticator app in your Proton account settings, then sign in with its code."
+         Add an authenticator app in your account settings, then sign in with its code."
     )]
     SecurityKeyOnly,
     /// Proton blocks sign-ins from this client for now. Its own message claims

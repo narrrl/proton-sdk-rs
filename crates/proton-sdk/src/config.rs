@@ -2,11 +2,19 @@
 
 use std::time::Duration;
 
-/// Default base URL for the Proton Drive API.
+/// Proton's own Drive API, the default server. Point
+/// [`ProtonClientConfiguration::with_base_url`] elsewhere to talk to another
+/// server that speaks the same API.
 pub const DEFAULT_BASE_URL: &str = "https://drive-api.proton.me/";
 
-/// Default redirect URI sent with token refresh requests.
+/// Proton's redirect URI, sent with token refresh requests by default.
 pub const DEFAULT_REFRESH_REDIRECT_URI: &str = "https://proton.me";
+
+/// Proton's hosted human-verification (CAPTCHA) page.
+pub const DEFAULT_VERIFICATION_BASE: &str = "https://verify.proton.me/";
+
+/// The registrable domains Proton serves its API and web apps from.
+const PROTON_DOMAINS: [&str; 3] = ["proton.me", "protonmail.com", "protonmail.ch"];
 
 /// Default per-request timeout, matching `ProtonApiDefaults.DefaultTimeoutSeconds`.
 /// Applies to the JSON API calls (link details, listings, revision creation) —
@@ -84,7 +92,9 @@ impl RetryPolicy {
 /// Content type used for the `Accept` header on API requests.
 pub const API_CONTENT_TYPE: &str = "application/vnd.protonmail.api+json";
 
-/// Configuration for a Proton client session.
+/// Configuration for a client session against a server speaking the Proton
+/// Drive API: Proton's own by default, or another one through
+/// [`with_base_url`](Self::with_base_url).
 ///
 /// `app_version` is mandatory and must honour the operational requirements in
 /// the SDK README (`external-drive-{name}@{semver}-{channel}`), sent as the
@@ -111,6 +121,11 @@ pub struct ProtonClientConfiguration {
     /// server sends against them; a server with its own modulus signs it
     /// with one of these. Empty by default.
     pub trusted_modulus_keys: Vec<String>,
+    /// The human-verification page to send the user to when the server asks
+    /// for one. `None` (the default) means Proton's page, and only while the
+    /// base URL is Proton's own: another server's challenge token is never
+    /// handed to Proton. See [`verification_base`](Self::verification_base).
+    pub verification_base: Option<String>,
 }
 
 impl ProtonClientConfiguration {
@@ -126,7 +141,37 @@ impl ProtonClientConfiguration {
             retry_policy: RetryPolicy::default(),
             extra_root_certificates: Vec::new(),
             trusted_modulus_keys: Vec::new(),
+            verification_base: None,
         }
+    }
+
+    /// Whether the base URL is one of Proton's own hosts.
+    pub fn is_proton_server(&self) -> bool {
+        is_proton_url(&self.base_url)
+    }
+
+    /// The human-verification page for this server: the configured
+    /// [`verification_base`](Self::verification_base) field, else Proton's page
+    /// when the base URL is Proton's, else `None`. `None` means the server
+    /// asked for a verification this client has no page for.
+    pub fn verification_base(&self) -> Option<&str> {
+        match &self.verification_base {
+            Some(base) => Some(base),
+            None if self.is_proton_server() => Some(DEFAULT_VERIFICATION_BASE),
+            None => None,
+        }
+    }
+
+    /// Send human-verification challenges to `base` instead of the default.
+    pub fn with_verification_base(mut self, base: impl Into<String>) -> Self {
+        self.verification_base = Some(base.into());
+        self
+    }
+
+    /// Send `uri` as the redirect URI with token refreshes.
+    pub fn with_refresh_redirect_uri(mut self, uri: impl Into<String>) -> Self {
+        self.refresh_redirect_uri = uri.into();
+        self
     }
 
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
@@ -164,10 +209,53 @@ impl ProtonClientConfiguration {
     }
 
     /// Also trust an SRP modulus signed by `armored_public_key`, besides one
-    /// signed by Proton's key. Proton's servers never need it; a self-hosted
-    /// server that generates its own modulus does.
+    /// signed by Proton's key. Proton's servers never need it; a server that
+    /// generates its own modulus does.
     pub fn with_trusted_modulus_key(mut self, armored_public_key: impl Into<String>) -> Self {
         self.trusted_modulus_keys.push(armored_public_key.into());
         self
+    }
+}
+
+/// Whether `url`'s host is one of Proton's domains or a subdomain of one.
+pub fn is_proton_url(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    let host = host_port
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    PROTON_DOMAINS
+        .iter()
+        .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proton_hosts_are_recognised_and_lookalikes_are_not() {
+        for url in [
+            DEFAULT_BASE_URL,
+            "https://mail.proton.me/api/",
+            "https://drive.protonmail.com",
+            "https://account.protonmail.ch:443/x",
+            "https://drive-api.proton.me./",
+        ] {
+            assert!(is_proton_url(url), "{url}");
+        }
+        for url in [
+            "https://drive.example.org/",
+            "https://notproton.me/",
+            "https://proton.me.evil.example/",
+            "https://proton.me@evil.example/",
+            "http://localhost:8080/",
+        ] {
+            assert!(!is_proton_url(url), "{url}");
+        }
     }
 }

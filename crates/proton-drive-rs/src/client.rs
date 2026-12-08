@@ -138,8 +138,8 @@ const MAX_CONCURRENT_NODE_BUILDS: usize = 8;
 /// lone transfer still saturates it and a second one is not starved.
 pub(crate) const DEFAULT_MAX_INFLIGHT_BLOCKS: usize = 16;
 
-/// Where Proton serves public links: `{base}/urls/{token}#{password}`. A
-/// self-hosted server serves them elsewhere; see
+/// Where Proton serves public links: `{base}/urls/{token}#{password}`.
+/// Another server speaking the Proton Drive API serves them elsewhere; see
 /// [`ProtonDriveClient::with_public_link_base`].
 pub const DEFAULT_PUBLIC_LINK_BASE: &str = "https://drive.proton.me";
 

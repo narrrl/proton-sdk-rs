@@ -303,7 +303,10 @@ async fn shared_with_me_and_incoming_invitations_read() {
         .list_incoming_invitations()
         .await
         .expect("photos list_incoming_invitations must not error");
-    eprintln!("[info] photo invitations count: {}", photo_invitations.len());
+    eprintln!(
+        "[info] photo invitations count: {}",
+        photo_invitations.len()
+    );
 }
 
 /// The shared-by-me read surface must resolve on both volumes: the main volume
