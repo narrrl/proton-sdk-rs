@@ -1783,6 +1783,16 @@ pub enum ShareTargetType {
 }
 
 impl ShareTargetType {
+    /// Every known target type, in wire order.
+    pub const ALL: [Self; 6] = [
+        Self::Root,
+        Self::Folder,
+        Self::File,
+        Self::Album,
+        Self::Photo,
+        Self::ProtonVendor,
+    ];
+
     pub fn from_raw(value: i32) -> Option<Self> {
         match value {
             0 => Some(Self::Root),
@@ -2372,6 +2382,16 @@ pub struct InvitationListItemDto {
         deserialize_with = "null_as_default"
     )]
     pub share_target_type: i32,
+}
+
+/// `GET v2/user-link-access?VolumeID=…&LinkID=…` — the current user's pending
+/// invitations that grant access to one node, directly or through an
+/// ancestor (API `LinkAccessesResponseDto`). Not paged, and not filtered by
+/// share target type server-side.
+#[derive(Debug, Deserialize)]
+pub struct UserLinkAccessResponse {
+    #[serde(rename = "Invitations", default, deserialize_with = "null_as_default")]
+    pub invitations: Vec<InvitationListItemDto>,
 }
 
 /// `GET v2/shares/invitations/{invitationID}` — the encrypted invitation, the

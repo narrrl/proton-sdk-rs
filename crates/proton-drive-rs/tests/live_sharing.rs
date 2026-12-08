@@ -284,6 +284,26 @@ async fn shared_with_me_and_incoming_invitations_read() {
         .await
         .expect("list_incoming_invitations must not error");
     eprintln!("[info] incoming invitations count: {}", incoming.len());
+
+    // Per-node lookup (`v2/user-link-access`): on our own root nothing can be
+    // pending for us, so empty is the expected answer; what must hold is that
+    // the endpoint answers and the shape parses.
+    let root = client
+        .get_my_files_folder()
+        .await
+        .expect("get_my_files_folder must not error");
+    let for_root = client
+        .list_incoming_invitations_for(&root.uid)
+        .await
+        .expect("list_incoming_invitations_for must not error");
+    eprintln!("[info] invitations for own root: {}", for_root.len());
+
+    let photos = ProtonPhotosClient::from_drive_client(client.clone());
+    let photo_invitations = photos
+        .list_incoming_invitations()
+        .await
+        .expect("photos list_incoming_invitations must not error");
+    eprintln!("[info] photo invitations count: {}", photo_invitations.len());
 }
 
 /// The shared-by-me read surface must resolve on both volumes: the main volume

@@ -46,6 +46,17 @@ git -C "$SDK" fetch --quiet origin
 # Upstream force-pushes: a dangling pin used to read as "up to date", and a
 # rewritten-away pin still resolves locally until gc. Require ancestry instead.
 PIN="$(git -C "$SDK" rev-parse --verify --quiet "${PIN}^{commit}" || true)"
+if [ -n "$PIN" ] && ! git -C "$SDK" merge-base --is-ancestor "$PIN" "$REMOTE_REF"; then
+  # The old object usually survives locally until gc: find its rewritten twin
+  # upstream by author date + subject, which a rebase keeps.
+  key="$(git -C "$SDK" log -1 --format='%aI %s' "$PIN")"
+  twin="$(git -C "$SDK" log --format='%H %aI %s' "$REMOTE_REF" | awk -v k="$key" '!found && substr($0, 42) == k { print $1; found = 1 }')"
+  if [ -n "$twin" ]; then
+    echo "warning: upstream rewrote history; pin ${PIN:0:8} is now ${twin:0:8} (same date + subject)." >&2
+    echo "         update Pinned in UPSTREAM_SYNC.md to $twin" >&2
+    PIN="$twin"
+  fi
+fi
 if [ -z "$PIN" ] || ! git -C "$SDK" merge-base --is-ancestor "$PIN" "$REMOTE_REF"; then
   echo "error: pinned commit is not in the upstream history of $REMOTE_REF." >&2
   echo "       upstream rewrote its history; re-pin from a commit date in the log." >&2

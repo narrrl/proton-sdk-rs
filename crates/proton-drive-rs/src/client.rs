@@ -60,14 +60,14 @@ use crate::dtos::{
     ExternalInvitationResponseDto, ExternalInvitationsResponse, FileContentDigests,
     FileCreationRequest, FileCreationResponse, FindPhotoDuplicatesRequest,
     FindPhotoDuplicatesResponse, FolderChildrenResponse, FolderCreationRequest,
-    FolderCreationResponse, FolderSizeResponse, InvitationDetailsResponse, InvitationsListResponse,
-    InviteEmailDetailsDto, InviteExternalUserRequest, InviteExternalUserResponse,
-    InviteProtonUserInvitationDto, InviteProtonUserRequest, InviteProtonUserResponse,
-    LatestVolumeEventResponse, LinkDetailsDto, LinkDetailsRequest, LinkDetailsResponse, LinkDto,
-    LinkType, LocationExtendedAttributes, ModulusResponse, MoveLinkRequest, MoveMultipleLinksItem,
-    MoveMultipleLinksRequest, MultipleLinksRequest, MyFilesShareResponse,
-    NodeNameAvailabilityRequest, NodeNameAvailabilityResponse, PhotoTagsRequest,
-    PhotosAttributesDto, PhotosVolumeCreationRequest, PhotosVolumeLinkCreation,
+    FolderCreationResponse, FolderSizeResponse, InvitationDetailsResponse, InvitationListItemDto,
+    InvitationsListResponse, InviteEmailDetailsDto, InviteExternalUserRequest,
+    InviteExternalUserResponse, InviteProtonUserInvitationDto, InviteProtonUserRequest,
+    InviteProtonUserResponse, LatestVolumeEventResponse, LinkDetailsDto, LinkDetailsRequest,
+    LinkDetailsResponse, LinkDto, LinkType, LocationExtendedAttributes, ModulusResponse,
+    MoveLinkRequest, MoveMultipleLinksItem, MoveMultipleLinksRequest, MultipleLinksRequest,
+    MyFilesShareResponse, NodeNameAvailabilityRequest, NodeNameAvailabilityResponse,
+    PhotoTagsRequest, PhotosAttributesDto, PhotosVolumeCreationRequest, PhotosVolumeLinkCreation,
     PhotosVolumeShareCreation, PublicLinkSettingsDto, RemovePhotosFromAlbumRequest,
     RenameLinkRequest, ReportRecentlyAccessedItem, ReportRecentlyAccessedRequest, RevisionConflict,
     RevisionCreationRequest, RevisionCreationResponse, RevisionDto, RevisionListItemDto,
@@ -78,8 +78,8 @@ use crate::dtos::{
     SmallUploadResponse, ThumbnailBlockListRequest, ThumbnailBlockListResponse,
     ThumbnailCreationRequest, ThumbnailDto, TimelinePhotoListResponse, TransferPhotoLinkItem,
     TransferPhotosRequest, TransferPhotosResponse, UpdatePermissionsRequest,
-    UpdatePublicLinkRequest, VolumeCreationRequest, VolumeEventDto, VolumeEventListResponse,
-    VolumeListResponse, VolumeTrashResponse,
+    UpdatePublicLinkRequest, UserLinkAccessResponse, VolumeCreationRequest, VolumeEventDto,
+    VolumeEventListResponse, VolumeListResponse, VolumeTrashResponse,
 };
 use crate::events::{DriveEvent, DriveEventScopeId};
 use crate::node::{
@@ -4680,25 +4680,85 @@ impl ProtonDriveClient {
     /// invitation's detail so the caller has the shared item's name. A single
     /// invitation that fails to load is logged and skipped rather than failing
     /// the whole listing. Mirrors JS `iterateInvitations`.
+    ///
+    /// Only Drive items (folders, files, vendor items) are listed: album and
+    /// photo invitations belong to
+    /// [`ProtonPhotosClient::list_incoming_invitations`](crate::ProtonPhotosClient::list_incoming_invitations),
+    /// as in JS, where each client asks for its own `ShareTargetTypes[]`.
     pub async fn list_incoming_invitations(&self) -> Result<Vec<IncomingInvitation>> {
         let mut timer = self.telemetry.start("list_incoming_invitations");
+        let invitations = self
+            .incoming_invitations_of(ShareTargetType::is_drive_item)
+            .await?;
+        timer.success();
+        Ok(invitations)
+    }
+
+    /// The pending invitations that grant the current user access to `uid`:
+    /// an invitation to the node itself or to any of its ancestor folders.
+    /// Mirrors JS `iterateInvitations(nodeUid)` (`GET v2/user-link-access`).
+    ///
+    /// Each invitation's [`node_uid`](IncomingInvitation::node_uid) is the
+    /// *shared* node, which can be an ancestor of `uid`. Accepting it gives
+    /// access to `uid`. Kept to Drive items like
+    /// [`list_incoming_invitations`](Self::list_incoming_invitations); an
+    /// invitation that fails to load is logged and skipped.
+    pub async fn list_incoming_invitations_for(
+        &self,
+        uid: &NodeUid,
+    ) -> Result<Vec<IncomingInvitation>> {
+        let mut timer = self.telemetry.start("list_incoming_invitations_for");
+        let invitations = self
+            .node_invitations_of(uid, ShareTargetType::is_drive_item)
+            .await?;
+        timer.success();
+        Ok(invitations)
+    }
+
+    /// Page `v2/shares/invitations` for the target types `keep` accepts and
+    /// load each one. The server filters by `ShareTargetTypes[]`; `keep` is
+    /// applied again to each item, as JS does, so an older server that ignores
+    /// the parameter cannot leak another client's invitations in.
+    pub(crate) async fn incoming_invitations_of(
+        &self,
+        keep: fn(ShareTargetType) -> bool,
+    ) -> Result<Vec<IncomingInvitation>> {
+        let filter = share_target_types_query(keep);
         let mut ids = Vec::new();
         let mut anchor: Option<String> = None;
         loop {
             let path = match &anchor {
-                Some(a) => format!("v2/shares/invitations?AnchorID={a}"),
-                None => "v2/shares/invitations".to_string(),
+                Some(a) => format!("v2/shares/invitations?{filter}&AnchorID={a}"),
+                None => format!("v2/shares/invitations?{filter}"),
             };
             let page: InvitationsListResponse = self.http.get(&path).await?;
-            for item in page.invitations {
-                ids.push(item.invitation_id);
-            }
+            ids.extend(supported_invitation_ids(page.invitations, keep));
             anchor = page.anchor_id.filter(|a| !a.is_empty());
             if !page.more || anchor.is_none() {
                 break;
             }
         }
+        Ok(self.load_incoming_invitations(ids).await)
+    }
 
+    /// `GET v2/user-link-access` for `uid`, kept to the target types `keep`
+    /// accepts (the endpoint takes no type filter) and loaded.
+    pub(crate) async fn node_invitations_of(
+        &self,
+        uid: &NodeUid,
+        keep: fn(ShareTargetType) -> bool,
+    ) -> Result<Vec<IncomingInvitation>> {
+        let path = format!(
+            "v2/user-link-access?VolumeID={}&LinkID={}",
+            uid.volume_id, uid.link_id
+        );
+        let response: UserLinkAccessResponse = self.http.get(&path).await?;
+        let ids = supported_invitation_ids(response.invitations, keep);
+        Ok(self.load_incoming_invitations(ids).await)
+    }
+
+    /// Fetch and decrypt each invitation, skipping (and logging) any that fail.
+    async fn load_incoming_invitations(&self, ids: Vec<String>) -> Vec<IncomingInvitation> {
         let mut invitations = Vec::with_capacity(ids.len());
         for id in ids {
             match self.incoming_invitation_detail(&id).await {
@@ -4706,8 +4766,7 @@ impl ProtonDriveClient {
                 Err(e) => tracing::warn!(invitation = %id, "failed to load invitation: {e}"),
             }
         }
-        timer.success();
-        Ok(invitations)
+        invitations
     }
 
     /// Accept an invitation addressed to us, gaining access to the shared node.
@@ -9973,6 +10032,40 @@ fn drive_items(page: &SharedWithMeResponse) -> Vec<SharedWithMeItem> {
     items_of(page, ShareTargetType::is_drive_item)
 }
 
+/// The `ShareTargetTypes[]=…` query for every target type `keep` accepts
+/// (JS `iterateInvitationUids`).
+fn share_target_types_query(keep: fn(ShareTargetType) -> bool) -> String {
+    ShareTargetType::ALL
+        .into_iter()
+        .filter(|kind| keep(*kind))
+        .map(|kind| format!("ShareTargetTypes[]={}", kind as i32))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// The ids of the invitations whose target type `keep` accepts; the rest are
+/// logged and dropped (JS `getSupportedInvitationUid`).
+fn supported_invitation_ids(
+    items: Vec<InvitationListItemDto>,
+    keep: fn(ShareTargetType) -> bool,
+) -> Vec<String> {
+    items
+        .into_iter()
+        .filter_map(|item| {
+            if ShareTargetType::from_raw(item.share_target_type).is_some_and(keep) {
+                Some(item.invitation_id)
+            } else {
+                tracing::debug!(
+                    invitation = %item.invitation_id,
+                    share_target_type = item.share_target_type,
+                    "skipping invitation of another client's share target type"
+                );
+                None
+            }
+        })
+        .collect()
+}
+
 /// Every item of one `v2/sharedwithme` page that a client opens through its
 /// membership share: the Drive items and the albums and photos. Only a `Root`
 /// target and unknown types are dropped. This feeds the share-key index, not a
@@ -10172,6 +10265,46 @@ mod tests {
             indexed,
             ["folder", "album", "file", "vendor"].map(LinkId::new)
         );
+    }
+
+    #[test]
+    fn invitation_listings_ask_each_client_for_its_own_target_types() {
+        use super::share_target_types_query;
+        use crate::dtos::ShareTargetType;
+        assert_eq!(
+            share_target_types_query(ShareTargetType::is_drive_item),
+            "ShareTargetTypes[]=1&ShareTargetTypes[]=2&ShareTargetTypes[]=5"
+        );
+        assert_eq!(
+            share_target_types_query(ShareTargetType::is_photos_item),
+            "ShareTargetTypes[]=3&ShareTargetTypes[]=4"
+        );
+    }
+
+    #[test]
+    fn user_link_access_keeps_only_the_clients_target_types() {
+        use super::supported_invitation_ids;
+        use crate::dtos::{ShareTargetType, UserLinkAccessResponse};
+        // `v2/user-link-access` takes no type filter, and `Invitations` is
+        // nullable (`LinkAccessesResponseDto`).
+        let ids = |keep| {
+            let response: UserLinkAccessResponse = serde_json::from_str(
+                r#"{"Code":1000,"ContextShare":null,"Invitations":[
+                    {"VolumeID":"v","ShareID":"s1","InvitationID":"folder","ShareTargetType":1},
+                    {"VolumeID":"v","ShareID":"s2","InvitationID":"album","ShareTargetType":3},
+                    {"VolumeID":"v","ShareID":"s3","InvitationID":"root","ShareTargetType":0},
+                    {"VolumeID":"v","ShareID":"s4","InvitationID":"future","ShareTargetType":99}
+                ]}"#,
+            )
+            .unwrap();
+            supported_invitation_ids(response.invitations, keep)
+        };
+        assert_eq!(ids(ShareTargetType::is_drive_item), ["folder"]);
+        assert_eq!(ids(ShareTargetType::is_photos_item), ["album"]);
+
+        let empty: UserLinkAccessResponse =
+            serde_json::from_str(r#"{"Code":1000,"Invitations":null}"#).unwrap();
+        assert!(empty.invitations.is_empty());
     }
 
     #[test]

@@ -11,6 +11,15 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ### Added
 
+- **Invitations for one item.** `ProtonDriveClient::list_incoming_invitations_for(uid)`
+  lists the pending invitations that grant the current user access to a
+  node, to it or to one of its ancestor folders (`GET v2/user-link-access`),
+  as the TS SDK's `iterateInvitations(nodeUid)` does. Each invitation's
+  `node_uid` is the shared node, which can be an ancestor of `uid`.
+- **Photos invitations.** `ProtonPhotosClient` gains
+  `list_incoming_invitations`, `list_incoming_invitations_for`,
+  `accept_invitation` and `reject_invitation` for album and photo shares
+  (TS `ProtonDrivePhotosClient.iterateInvitations` and friends).
 - **Unsharing a node.** `ProtonDriveClient::unshare_node` deletes the
   node's standard share with its members, invitations and public link
   (`DELETE shares/{sid}?Force=1`), as the TS SDK's `unshareNode` without
@@ -50,6 +59,13 @@ This file starts after 0.9.2; earlier changes are in the git history.
   (`https://drive.proton.me`). Only URLs the client rebuilds itself use it,
   which today means `list_bookmarks`: the API answers bookmarks with a token
   only. Links answered with a `PublicUrl` keep the server's URL.
+
+### Changed
+
+- **`ProtonDriveClient::list_incoming_invitations` lists Drive items only.**
+  It now sends `ShareTargetTypes[]` for folders, files and vendor items and
+  drops any other type it gets back, as the TS SDK does; album and photo
+  invitations moved to `ProtonPhotosClient::list_incoming_invitations`.
 
 ### Fixed
 
