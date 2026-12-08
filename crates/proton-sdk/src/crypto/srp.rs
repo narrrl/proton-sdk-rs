@@ -24,7 +24,7 @@ use super::errors::CryptoError;
 pub const DEFAULT_BIT_LENGTH: usize = 2048;
 
 /// Proton's public key for verifying the SRP modulus signature (`proton@srp.modulus`).
-const MODULUS_PUBKEY: &str = "-----BEGIN PGP PUBLIC KEY BLOCK-----
+pub(crate) const MODULUS_PUBKEY: &str = "-----BEGIN PGP PUBLIC KEY BLOCK-----
 
 xjMEXAHLgxYJKwYBBAHaRw8BAQdAFurWXXwjTemqjD7CXjXVyKf0of7n9Ctm
 L8v9enkzggHNEnByb3RvbkBzcnAubW9kdWx1c8J3BBAWCgApBQJcAcuDBgsJ
