@@ -9,6 +9,14 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+## [0.15.1] — 2026-12-08
+
+### Added
+
+- **A public key's fingerprint.** `crypto::PublicKey::fingerprint` gives the
+  primary key's OpenPGP fingerprint as uppercase hex, as `gpg` prints it, to
+  pin a key or compare it with one read out of band.
+
 ## [0.15.0] — 2026-12-08
 
 ### Added

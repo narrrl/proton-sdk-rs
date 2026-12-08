@@ -14,7 +14,7 @@ use pgp::composed::{
     Deserializable, DetachedSignature, Message, SignedPublicKey, SignedSecretKey,
     VerificationResult,
 };
-use pgp::types::{Password, VerifyingKey};
+use pgp::types::{KeyDetails, Password, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 use super::encrypt::SIGNATURE_CONTEXT_NOTATION;
@@ -56,6 +56,13 @@ impl PublicKey {
         let (key, _headers) = SignedPublicKey::from_string(armored)
             .map_err(|e| CryptoError::Parse(format!("public key: {e}")))?;
         Ok(Self { key })
+    }
+
+    /// The primary key's OpenPGP fingerprint as uppercase hex, as
+    /// `gpg --with-colons --fingerprint` prints it: the stable name to pin a
+    /// key by or to compare with one read out of band.
+    pub fn fingerprint(&self) -> String {
+        format!("{:X}", self.key.primary_key.fingerprint())
     }
 
     pub(crate) fn signed(&self) -> &SignedPublicKey {
@@ -239,6 +246,16 @@ fn verify_message(message: &Message<'_>, ring: &VerificationKeyRing) -> Verifica
 mod tests {
     use super::*;
     use crate::crypto::generate_node_key;
+
+    /// Cross-checked with `gpg --with-colons --show-keys` on the same key.
+    #[test]
+    fn a_public_key_fingerprint_matches_gpg() {
+        let key = PublicKey::from_armored(crate::crypto::srp::MODULUS_PUBKEY).expect("parse");
+        assert_eq!(
+            key.fingerprint(),
+            "248097092B458509C508DAC0350585C4E9518F26"
+        );
+    }
 
     #[test]
     fn detached_signature_verifies_against_signer() {
