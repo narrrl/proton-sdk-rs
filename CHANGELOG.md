@@ -9,6 +9,12 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+### Added
+
+- `ProtonPhotosClient::enumerate_trash`: the photos volume's trash, with
+  trash times. `ProtonDriveClient::enumerate_volume_trash_node_uids` lists
+  any volume's trash; `enumerate_trash_node_uids` still lists My files.
+
 ## [0.15.1] — 2026-12-08
 
 ### Added
