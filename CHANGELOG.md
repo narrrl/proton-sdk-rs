@@ -9,6 +9,8 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+## [0.15.2] — 2026-12-12
+
 ### Added
 
 - `ProtonPhotosClient::enumerate_trash`: the photos volume's trash, with
