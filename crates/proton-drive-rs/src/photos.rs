@@ -24,6 +24,7 @@ use crate::dtos::ShareTargetType;
 use crate::events::{DriveEvent, DriveEventScopeId};
 use crate::node::{
     FileThumbnail, Node, PhotoLocation, RecentlyAccessedReportItem, Thumbnail, ThumbnailType,
+    TrashedNode,
 };
 use crate::sharing::IncomingInvitation;
 
@@ -150,6 +151,24 @@ impl ProtonPhotosClient {
     /// creates the volume when it is missing.
     pub async fn get_photos_root(&self) -> Result<Option<Node>> {
         self.drive.get_photos_root().await
+    }
+
+    /// What is in the photos volume's trash, with the time each was
+    /// trashed. Empty when the account has no photos volume. Restore with
+    /// [`ProtonDriveClient::restore_nodes`], delete for good with
+    /// [`ProtonDriveClient::delete_nodes`].
+    pub async fn enumerate_trash(&self) -> Result<Vec<TrashedNode>> {
+        let Some(root) = self.get_photos_root().await? else {
+            return Ok(Vec::new());
+        };
+        let uids = self
+            .drive
+            .enumerate_volume_trash_node_uids(&root.uid.volume_id)
+            .await?;
+        if uids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.drive.enumerate_trashed_nodes_light(&uids).await
     }
 
     /// The photos root folder, creating the account's photos volume first when

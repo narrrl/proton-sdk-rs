@@ -1319,7 +1319,16 @@ impl ProtonDriveClient {
     /// decrypts — callers materialize via [`enumerate_nodes`](Self::enumerate_nodes).
     pub async fn enumerate_trash_node_uids(&self) -> Result<Vec<NodeUid>> {
         let volume_id = self.main_volume_id().await?;
+        self.enumerate_volume_trash_node_uids(&volume_id).await
+    }
 
+    /// As [`enumerate_trash_node_uids`](Self::enumerate_trash_node_uids), for
+    /// the trash of volume `volume_id`, e.g. the photos volume.
+    pub async fn enumerate_volume_trash_node_uids(
+        &self,
+        volume_id: &VolumeId,
+    ) -> Result<Vec<NodeUid>> {
+        let volume_id = volume_id.clone();
         let mut pages = TrashPages::default();
         for page in 0..MAX_TRASH_PAGES {
             let path = format!("volumes/{volume_id}/trash?PageSize={TRASH_PAGE_SIZE}&Page={page}");
