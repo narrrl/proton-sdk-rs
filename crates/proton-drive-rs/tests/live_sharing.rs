@@ -689,6 +689,96 @@ async fn a_visitor_sees_claimed_size_and_digest_on_shared_files() {
     cleanup(client, &folder).await;
 }
 
+/// The light listing reads names and revisions without unlocking any node's
+/// key, so it lists the same nodes as the full one, minus the claimed metadata
+/// only a node key opens.
+#[tokio::test]
+#[ignore = "live: needs test-account credentials"]
+async fn a_light_listing_names_the_same_nodes_without_their_claimed_metadata() {
+    let Some(live) = common::live_client().await else {
+        return;
+    };
+    let client = &live.client;
+
+    let folder = scratch_folder(client, "public-light").await;
+    let contents = positional_payload(16 << 10);
+    let name = format!("light-{}.bin", common::unique_suffix());
+    client
+        .upload_file(&folder, &name, "application/octet-stream", &contents)
+        .await
+        .expect("upload_file");
+    let season = client
+        .create_folder(&folder, "Season 1", None)
+        .await
+        .expect("create_folder");
+
+    let link = client
+        .create_public_link(&folder, MemberRole::Viewer, None, None)
+        .await
+        .expect("create_public_link");
+    let url = link.url.clone().expect("a created link must carry its URL");
+    let visitor = ProtonDrivePublicLinkClient::open(common::config(), &url, None)
+        .await
+        .expect("open public link");
+
+    let root = visitor.root_uid().clone();
+    let uids = visitor
+        .enumerate_folder_children_node_uids(&root)
+        .await
+        .expect("list the shared folder");
+    let full = visitor.enumerate_nodes(&uids).await.expect("full listing");
+    let light = visitor
+        .enumerate_folder_children_light(&root)
+        .await
+        .expect("light listing");
+
+    let summary = |nodes: &[proton_drive_rs::Node]| {
+        let mut rows: Vec<_> = nodes
+            .iter()
+            .map(|node| {
+                let revision = match &node.kind {
+                    proton_drive_rs::NodeKind::File {
+                        active_revision_id, ..
+                    } => active_revision_id.clone(),
+                    _ => None,
+                };
+                (
+                    node.uid.clone(),
+                    node.name.clone(),
+                    node.is_folder(),
+                    revision,
+                )
+            })
+            .collect();
+        rows.sort_by(|a, b| a.1.cmp(&b.1));
+        rows
+    };
+    assert_eq!(summary(&light), summary(&full));
+    let file = light
+        .iter()
+        .find(|node| node.name == name)
+        .expect("the file is listed");
+    match &file.kind {
+        proton_drive_rs::NodeKind::File {
+            claimed_size,
+            total_size_on_storage,
+            ..
+        } => {
+            assert_eq!(*claimed_size, None, "a light node leaves its key locked");
+            assert!(*total_size_on_storage > 0);
+        }
+        other => panic!("expected a file, got {other:?}"),
+    }
+    // A folder listed light can still be walked into.
+    let inside = visitor
+        .enumerate_folder_children_light(&season)
+        .await
+        .expect("list the season folder");
+    assert!(inside.is_empty());
+
+    cleanup(client, &folder).await;
+}
+
 /// Renewing the session must not strand a reader that was already handed out —
 /// the whole reason the session is swapped in place rather than replaced.
 ///

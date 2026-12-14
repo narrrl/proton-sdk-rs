@@ -174,3 +174,12 @@ fn public_link_enumerate_nodes_is_spawnable(
 ) -> JoinHandle<proton_sdk::error::Result<Vec<proton_drive_rs::Node>>> {
     tokio::spawn(async move { client.enumerate_nodes(&uids).await })
 }
+
+/// `enumerate_folder_children_light` inside a spawned task, as a crawl that
+/// spreads its listings over the runtime's workers runs it.
+fn enumerate_folder_children_light_is_spawnable(
+    client: ProtonDrivePublicLinkClient,
+    folder: NodeUid,
+) -> JoinHandle<proton_sdk::error::Result<Vec<proton_drive_rs::Node>>> {
+    tokio::spawn(async move { client.enumerate_folder_children_light(&folder).await })
+}

@@ -9,6 +9,16 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+### Added
+
+- **A public link listed without unlocking every node key.**
+  `ProtonDrivePublicLinkClient::enumerate_nodes_light` and
+  `enumerate_folder_children_light` decrypt each node's name only. A file
+  comes back with its revision id, media type and size on storage, but
+  without `claimed_size`, `claimed_modification_time` or `content_sha1`.
+  Unlocking a node key costs tens of milliseconds, so a crawl of a large
+  shared folder that only needs names and revisions finishes much sooner.
+
 ## [0.15.2] — 2026-12-12
 
 ### Added
