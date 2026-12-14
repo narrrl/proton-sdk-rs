@@ -19,6 +19,11 @@ This file starts after 0.9.2; earlier changes are in the git history.
 - **Reading a node unlocks one half of its key, not both.** `PrivateKey` leaves
   the primary key locked until the first signature, which halves the cost of
   opening files that were uploaded with the larger count.
+- **A file opens in one round trip when its revision is known.**
+  `open_revision` asks for the block table of the revision in the entity cache
+  while it asks for the link details, and `open_revision_at` does so for the
+  revision it is given. If the server names another active revision, the early
+  table is dropped and the right one is fetched, as before.
 
 ## [0.15.4] — 2026-12-15
 
