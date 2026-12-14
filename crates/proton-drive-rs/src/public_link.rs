@@ -57,6 +57,10 @@ use crate::client::{
     parse_public_link_url, reencrypt_name, validate_node_name,
 };
 use crate::crypto::{decrypt_extended_attributes_unverified, decrypt_link};
+
+/// Nodes built at once from one batch of link details when their keys are
+/// unlocked, as in the account client.
+const MAX_CONCURRENT_NODE_BUILDS: usize = 8;
 use crate::dtos::{
     AggregateLinksResponse, FileCreationRequest, FileCreationResponse, FileDto,
     FolderChildrenResponse, FolderCreationRequest, FolderCreationResponse, LinkDetailsDto,
@@ -656,6 +660,33 @@ impl ProtonDrivePublicLinkClient {
     /// limit, which an unchunked call silently exceeded on any folder past 150
     /// children — and the batches are fetched several at a time.
     pub async fn enumerate_nodes(&self, uids: &[NodeUid]) -> Result<Vec<Node>> {
+        self.enumerate_nodes_detail(uids, false).await
+    }
+
+    /// As [`enumerate_nodes`](Self::enumerate_nodes), decrypting only what the
+    /// parent key reads: each node's name. No node's own key is unlocked, so a
+    /// file comes without `claimed_size`, `claimed_modification_time` or
+    /// `content_sha1`; its revision id, media type and size on storage are
+    /// there.
+    ///
+    /// Unlocking a node key is an S2K derivation of tens of milliseconds, and
+    /// [`enumerate_nodes`](Self::enumerate_nodes) does it for every node it
+    /// builds. A walk that only needs names and revisions — a catalog crawl
+    /// that knows the sizes it read before — pays it for nothing; this skips
+    /// it. A folder's key is still unlocked once, and cached, when its own
+    /// children are listed.
+    pub async fn enumerate_nodes_light(&self, uids: &[NodeUid]) -> Result<Vec<Node>> {
+        self.enumerate_nodes_detail(uids, true).await
+    }
+
+    /// One folder's children, as [`enumerate_nodes_light`](Self::enumerate_nodes_light)
+    /// gives them.
+    pub async fn enumerate_folder_children_light(&self, folder_uid: &NodeUid) -> Result<Vec<Node>> {
+        let child_uids = self.enumerate_folder_children_node_uids(folder_uid).await?;
+        self.enumerate_nodes_light(&child_uids).await
+    }
+
+    async fn enumerate_nodes_detail(&self, uids: &[NodeUid], light: bool) -> Result<Vec<Node>> {
         if uids.is_empty() {
             return Ok(Vec::new());
         }
@@ -682,19 +713,55 @@ impl ProtonDrivePublicLinkClient {
             let mut responses = stream::iter(batches).buffered(MAX_CONCURRENT_DETAIL_FETCHES);
 
             while let Some(response) = responses.try_next().await? {
-                for details in &response.links {
-                    let parent_key = match self.resolve_parent_key(&volume_id, details).await {
-                        Ok(key) => key,
+                let mut keyed = Vec::with_capacity(response.links.len());
+                for details in response.links {
+                    match self.resolve_parent_key(&volume_id, &details).await {
+                        Ok(key) => keyed.push((details, key)),
                         Err(e) => {
                             tracing::warn!(link_id = %details.link.id, "skipping node: {e}");
-                            continue;
                         }
-                    };
-                    match self.build_node(&volume_id, details, &parent_key) {
+                    }
+                }
+                // A full build unlocks each node's key, an S2K of tens of
+                // milliseconds: on the blocking pool, several at once, so a
+                // listing uses more than one core and never stalls the reactor.
+                // A light one only decrypts a name and stays where it is.
+                let built: Vec<(LinkId, Result<Node>)> = if light {
+                    keyed
+                        .iter()
+                        .map(|(details, key)| {
+                            (
+                                details.link.id.clone(),
+                                self.build_node(&volume_id, details, key, true),
+                            )
+                        })
+                        .collect()
+                } else {
+                    stream::iter(keyed.into_iter().map(|(details, key)| {
+                        let client = self.clone();
+                        let volume_id = volume_id.clone();
+                        async move {
+                            let link_id = details.link.id.clone();
+                            let built = tokio::task::spawn_blocking(move || {
+                                client.build_node(&volume_id, &details, &key, false)
+                            })
+                            .await
+                            .unwrap_or_else(|e| {
+                                Err(ProtonError::invalid_operation(format!(
+                                    "node build task failed: {e}"
+                                )))
+                            });
+                            (link_id, built)
+                        }
+                    }))
+                    .buffered(MAX_CONCURRENT_NODE_BUILDS)
+                    .collect()
+                    .await
+                };
+                for (link_id, node) in built {
+                    match node {
                         Ok(node) => nodes.push(node),
-                        Err(e) => {
-                            tracing::warn!(link_id = %details.link.id, "skipping node: {e}")
-                        }
+                        Err(e) => tracing::warn!(link_id = %link_id, "skipping node: {e}"),
                     }
                 }
             }
@@ -1252,7 +1319,9 @@ impl ProtonDrivePublicLinkClient {
         Ok(node_key.decrypt_content_key(&packet_bytes)?)
     }
 
-    /// Build a public [`Node`] from a decrypted link.
+    /// Build a public [`Node`] from a decrypted link. `light` reads the name
+    /// only and leaves the node's key locked; see
+    /// [`enumerate_nodes_light`](Self::enumerate_nodes_light).
     ///
     /// Verification is left at its default (nothing claimed) — see the module
     /// note on why an anonymous visitor cannot check authorship.
@@ -1261,9 +1330,22 @@ impl ProtonDrivePublicLinkClient {
         volume_id: &VolumeId,
         details: &LinkDetailsDto,
         parent_key: &PrivateKey,
+        light: bool,
     ) -> Result<Node> {
         let link = &details.link;
-        let decrypted = decrypt_link(parent_key, link)?;
+        let decrypted = if light {
+            None
+        } else {
+            Some(decrypt_link(parent_key, link)?)
+        };
+        let name = match &decrypted {
+            Some(decrypted) => decrypted.name.clone(),
+            None => {
+                String::from_utf8(parent_key.decrypt_armored_message(&link.name)?).map_err(|e| {
+                    ProtonError::invalid_operation(format!("node name is not valid UTF-8: {e}"))
+                })?
+            }
+        };
 
         let kind = if matches!(link.parsed_type(), LinkType::Folder) {
             NodeKind::Folder
@@ -1276,9 +1358,10 @@ impl ProtonDrivePublicLinkClient {
             // nothing beyond one decrypt — no extra round-trip. Unverified,
             // because a visitor has no address book to resolve the signer
             // through; see the module note.
-            let common = active
-                .and_then(|revision| revision.extended_attributes.as_deref())
-                .and_then(|xattr| {
+            let common = decrypted
+                .as_ref()
+                .zip(active.and_then(|revision| revision.extended_attributes.as_deref()))
+                .and_then(|(decrypted, xattr)| {
                     match decrypt_extended_attributes_unverified(&decrypted.node_key, xattr) {
                         Ok(attrs) => attrs.common,
                         // Present but unreadable is worth a line — absent is
@@ -1315,7 +1398,7 @@ impl ProtonDrivePublicLinkClient {
                 .clone()
                 .map(|parent| NodeUid::new(volume_id.clone(), parent)),
             kind,
-            name: decrypted.name,
+            name,
             creation_time: link.creation_time,
             modification_time: link.modification_time,
             trashed: link.is_trashed(),
