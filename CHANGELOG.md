@@ -9,6 +9,17 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+### Changed
+
+- **Node keys that open at once.** New v4 node keys are locked with the S2K
+  count that go-crypto uses, 65,536 bytes, and no longer with rPGP's default of
+  16,777,216. The passphrase of a node key is 32 random bytes, so the count
+  never protected it, but every client that read the node paid for it, twice.
+  Keys that exist keep their lock.
+- **Reading a node unlocks one half of its key, not both.** `PrivateKey` leaves
+  the primary key locked until the first signature, which halves the cost of
+  opening files that were uploaded with the larger count.
+
 ## [0.15.5] — 2026-12-19
 
 ### Fixed

@@ -16,7 +16,10 @@ use pgp::composed::{
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::sym::SymmetricKeyAlgorithm;
 use pgp::packet::{Notation, SignatureConfig, SignatureType, Subpacket, SubpacketData};
-use pgp::types::{CompressionAlgorithm, EncryptionKey, KeyDetails, KeyVersion, Tag, Timestamp};
+use pgp::types::{
+    CompressionAlgorithm, EncryptionKey, KeyDetails, KeyVersion, S2kParams, StringToKey, Tag,
+    Timestamp,
+};
 use rand_08::RngCore;
 
 use super::errors::CryptoError;
@@ -123,6 +126,30 @@ pub fn generate_node_key_aead() -> Result<GeneratedNodeKey, CryptoError> {
     generate_node_key_versioned(KeyVersion::V6)
 }
 
+/// How many bytes the S2K of a v4 node key hashes, as the coded count of
+/// RFC 9580 §3.7.1.3: 65,536.
+///
+/// The count slows down guessing a passphrase that a person chose. A node key's
+/// passphrase is 32 random bytes, which no count makes harder to guess, but every
+/// reader of the node pays it. go-crypto, which the C# SDK locks keys with, uses
+/// this count (`PrivateKey.Encrypt`); rPGP's default is 256 times as large.
+const NODE_KEY_S2K_COUNT: u8 = 96;
+
+/// The lock of a new node key, with its own salt and IV.
+fn node_key_lock(rng: &mut rand_08::rngs::ThreadRng, version: KeyVersion) -> S2kParams {
+    if version != KeyVersion::V4 {
+        return S2kParams::new_default(rng, version);
+    }
+    let sym_alg = SymmetricKeyAlgorithm::AES256;
+    let mut iv = vec![0u8; sym_alg.block_size()];
+    rng.fill_bytes(&mut iv);
+    S2kParams::Cfb {
+        sym_alg,
+        s2k: StringToKey::new_iterated(rng, HashAlgorithm::Sha256, NODE_KEY_S2K_COUNT),
+        iv: iv.into(),
+    }
+}
+
 /// Generate a node key (Ed25519 primary + X25519 encryption subkey) at the given
 /// OpenPGP key version. v4 for legacy files/folders, v6 for AEAD files.
 fn generate_node_key_versioned(version: KeyVersion) -> Result<GeneratedNodeKey, CryptoError> {
@@ -138,6 +165,7 @@ fn generate_node_key_versioned(version: KeyVersion) -> Result<GeneratedNodeKey, 
         .key_type(KeyType::X25519)
         .can_encrypt(EncryptionCaps::All)
         .passphrase(Some(pw_string.clone()))
+        .s2k(Some(node_key_lock(&mut rng, version)))
         .build()
         .map_err(|e| CryptoError::Encrypt(format!("node subkey params: {e}")))?;
 
@@ -149,6 +177,7 @@ fn generate_node_key_versioned(version: KeyVersion) -> Result<GeneratedNodeKey, 
         .can_sign(true)
         .primary_user_id("Drive key <no-reply@proton.me>".into())
         .passphrase(Some(pw_string))
+        .s2k(Some(node_key_lock(&mut rng, version)))
         .subkey(subkey)
         .build()
         .map_err(|e| CryptoError::Encrypt(format!("node key params: {e}")))?;
@@ -364,7 +393,7 @@ pub(crate) fn encrypt_and_sign(
 /// (signing) key. Mirrors C# `PgpPrivateKey.Sign` / `SignDetached`.
 pub(crate) fn sign_detached(signer: &PrivateKey, data: &[u8]) -> Result<String, CryptoError> {
     let mut rng = rand_08::thread_rng();
-    let key = &signer.key().primary_key;
+    let key = signer.signing_key();
     let pw = signer.password();
 
     let mut config = SignatureConfig::from_key(&mut rng, key, SignatureType::Binary)
@@ -418,7 +447,7 @@ pub(crate) fn sign_detached_binary_with_context(
     context: &str,
 ) -> Result<Vec<u8>, CryptoError> {
     let mut rng = rand_08::thread_rng();
-    let key = &signer.key().primary_key;
+    let key = signer.signing_key();
     let pw = signer.password();
 
     let mut config = SignatureConfig::from_key(&mut rng, key, SignatureType::Binary)
@@ -629,7 +658,7 @@ impl RecipientOp for EncryptSignOp<'_> {
         }
         if let Some(signer) = self.signer {
             builder.sign(
-                &signer.key().primary_key,
+                signer.signing_key(),
                 signer.password(),
                 HashAlgorithm::Sha256,
             );
@@ -643,6 +672,43 @@ impl RecipientOp for EncryptSignOp<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The lock go-crypto's `PrivateKey.Encrypt` puts on a v4 key.
+    #[test]
+    fn a_node_key_is_locked_the_way_protons_clients_lock_it() {
+        use pgp::types::SecretParams;
+
+        let generated = generate_node_key().unwrap();
+        let (key, _) = <SignedSecretKey as pgp::composed::Deserializable>::from_string(
+            &generated.locked_armored,
+        )
+        .unwrap();
+        let mut salts = Vec::new();
+        for params in [
+            key.primary_key.secret_params(),
+            key.secret_subkeys[0].key.secret_params(),
+        ] {
+            let SecretParams::Encrypted(locked) = params else {
+                panic!("a node key leaves this computer locked");
+            };
+            let S2kParams::Cfb {
+                sym_alg: SymmetricKeyAlgorithm::AES256,
+                s2k:
+                    StringToKey::IteratedAndSalted {
+                        hash_alg: HashAlgorithm::Sha256,
+                        salt,
+                        count,
+                    },
+                ..
+            } = locked.string_to_key_params()
+            else {
+                panic!("another lock than go-crypto's");
+            };
+            assert_eq!((16 + (count & 15) as u32) << ((count >> 4) + 6), 65_536);
+            salts.push(*salt);
+        }
+        assert_ne!(salts[0], salts[1], "each half has a salt of its own");
+    }
 
     #[test]
     fn node_key_self_signatures_carry_the_key_time() {
