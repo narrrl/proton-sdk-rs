@@ -9,6 +9,8 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+## [0.15.3] — 2026-12-14
+
 ### Added
 
 - **A public link listed without unlocking every node key.**
