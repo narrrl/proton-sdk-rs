@@ -9,6 +9,8 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+## [0.15.4] — 2026-12-15
+
 ### Changed
 
 - **Node keys unlock off the async runtime everywhere.** Resolving a parent
