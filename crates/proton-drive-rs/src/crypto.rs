@@ -51,6 +51,23 @@ pub fn decrypt_link(parent_key: &PrivateKey, link: &LinkDto) -> Result<Decrypted
     Ok(DecryptedLink { node_key, name })
 }
 
+/// [`decrypt_link`] on the blocking pool.
+///
+/// Unlocking the node key runs its S2K, tens of milliseconds of pure CPU (far
+/// more on a weak 32-bit TV box). Run inline, it holds the calling task for
+/// that long; and where several folders are resolved inside one task, as the
+/// futures of a tree walk are, their unlocks then run one at a time on one
+/// core however many folders are in flight. Off the runtime, each runs on its
+/// own blocking thread and they overlap.
+pub(crate) async fn decrypt_link_blocking(
+    parent_key: &PrivateKey,
+    link: &LinkDto,
+) -> Result<DecryptedLink> {
+    let parent_key = parent_key.clone();
+    let link = link.clone();
+    blocking(move || decrypt_link(&parent_key, &link)).await
+}
+
 /// A claimed authorship: the signer's email (if any) and the public keys that
 /// can verify their signatures. Mirrors C# `AuthorshipClaim`.
 ///

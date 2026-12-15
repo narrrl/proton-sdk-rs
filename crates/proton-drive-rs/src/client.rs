@@ -41,7 +41,7 @@ use sha1::Sha1;
 
 use crate::cache::DriveEntityCache;
 use crate::crypto::{
-    decrypt_content_key_verified, decrypt_extended_attributes_verified, decrypt_link,
+    decrypt_content_key_verified, decrypt_extended_attributes_verified, decrypt_link_blocking,
     decrypt_link_name_verified, decrypt_link_verified, decrypt_share_key,
 };
 use crate::devices::{Device, DeviceMetadata, DeviceType};
@@ -1554,7 +1554,7 @@ impl ProtonDriveClient {
 
         // Resolve the node key and the content (session) key.
         let parent_key = self.resolve_parent_key(&uid.volume_id, &link).await?;
-        let node_key = decrypt_link(&parent_key, &link)?.node_key;
+        let node_key = decrypt_link_blocking(&parent_key, &link).await?.node_key;
         let content_key = node_key.decrypt_content_key(&content_key_packet)?;
 
         let (revision, blocks) = self
@@ -1657,7 +1657,7 @@ impl ProtonDriveClient {
         };
 
         let parent_key = self.resolve_parent_key(&uid.volume_id, &link).await?;
-        let node_key = decrypt_link(&parent_key, &link)?.node_key;
+        let node_key = decrypt_link_blocking(&parent_key, &link).await?.node_key;
         let content_key = node_key.decrypt_content_key(&content_key_packet)?;
 
         let (revision, blocks) = self
@@ -1944,7 +1944,9 @@ impl ProtonDriveClient {
         let parent_key = self
             .resolve_parent_key(&file_uid.volume_id, &detail.link)
             .await?;
-        Ok(decrypt_link(&parent_key, &detail.link)?.node_key)
+        Ok(decrypt_link_blocking(&parent_key, &detail.link)
+            .await?
+            .node_key)
     }
 
     /// Plaintext size of each content block, in block order.
@@ -2278,7 +2280,7 @@ impl ProtonDriveClient {
         let parent_key = self
             .resolve_parent_key_ctx(&uid.volume_id, &link, for_photos)
             .await?;
-        let node_key = decrypt_link(&parent_key, &link)?.node_key;
+        let node_key = decrypt_link_blocking(&parent_key, &link).await?.node_key;
         let content_key = node_key.decrypt_content_key(&content_key_packet)?;
 
         let listed = |thumbnails: &[ThumbnailDto]| -> Vec<(i32, String)> {
@@ -2796,7 +2798,9 @@ impl ProtonDriveClient {
         let parent_key = self
             .resolve_parent_key(&file_uid.volume_id, &detail.link)
             .await?;
-        let node_key = decrypt_link(&parent_key, &detail.link)?.node_key;
+        let node_key = decrypt_link_blocking(&parent_key, &detail.link)
+            .await?
+            .node_key;
         let content_key = node_key.decrypt_content_key(&content_key_packet)?;
         let (_address_id, email, signing_key) = self.membership_address().await?;
         Ok(SmallRevisionKeys {
@@ -5163,7 +5167,7 @@ impl ProtonDriveClient {
         let link = &detail.link;
 
         let parent_key = self.resolve_parent_key(&uid.volume_id, link).await?;
-        let node_key = decrypt_link(&parent_key, link)?.node_key;
+        let node_key = decrypt_link_blocking(&parent_key, link).await?.node_key;
 
         let (address_id, inviter_email, address_key) = self.membership_address_for(uid).await?;
 
@@ -5467,7 +5471,7 @@ impl ProtonDriveClient {
             })?
             .link;
 
-        let decrypted = decrypt_link(&share_key, link)?;
+        let decrypted = decrypt_link_blocking(&share_key, link).await?;
         self.cache
             .lock()
             .await
@@ -5666,7 +5670,7 @@ impl ProtonDriveClient {
             .ok_or_else(|| ProtonError::invalid_operation("file has no active revision"))?;
 
         let parent_key = self.resolve_parent_key(&volume_id, &link).await?;
-        let node_key = decrypt_link(&parent_key, &link)?.node_key;
+        let node_key = decrypt_link_blocking(&parent_key, &link).await?.node_key;
         let content_key = node_key.decrypt_content_key(&content_key_packet)?;
 
         let (address_id, email, signing_key) = self.membership_address().await?;
@@ -6122,7 +6126,7 @@ impl ProtonDriveClient {
         // The My Files root link's parent key is the share key.
         let root_link = &response.link.link;
         let root_uid = NodeUid::new(volume_id.clone(), root_link.id.clone());
-        let decrypted_root = decrypt_link(&share_key, root_link)?;
+        let decrypted_root = decrypt_link_blocking(&share_key, root_link).await?;
 
         let mut cache = self.cache.lock().await;
         cache.main_volume_id = Some(volume_id);
@@ -6316,7 +6320,7 @@ impl ProtonDriveClient {
 
         let root_link = &response.link.link;
         let root_uid = NodeUid::new(volume_id.clone(), root_link.id.clone());
-        let decrypted_root = decrypt_link(&share_key, root_link)?;
+        let decrypted_root = decrypt_link_blocking(&share_key, root_link).await?;
 
         let mut cache = self.cache.lock().await;
         cache.photos_root = Some(root_uid.clone());
@@ -7897,7 +7901,7 @@ impl ProtonDriveClient {
         let parent_key = self
             .resolve_parent_key_ctx(&uid.volume_id, &link, true)
             .await?;
-        let node_key = decrypt_link(&parent_key, &link)?.node_key;
+        let node_key = decrypt_link_blocking(&parent_key, &link).await?.node_key;
         let content_key = node_key.decrypt_content_key(&content_key_packet)?;
 
         let (revision, blocks) = self
@@ -7948,7 +7952,7 @@ impl ProtonDriveClient {
             .link;
 
         let parent_key = self.resolve_parent_key(&uid.volume_id, link).await?;
-        let decrypted = decrypt_link(&parent_key, link)?;
+        let decrypted = decrypt_link_blocking(&parent_key, link).await?;
 
         self.cache
             .lock()
@@ -8072,7 +8076,7 @@ impl ProtonDriveClient {
         };
 
         for ancestor in ancestry.iter().rev() {
-            let decrypted = decrypt_link(&key, ancestor)?;
+            let decrypted = decrypt_link_blocking(&key, ancestor).await?;
             let uid = NodeUid::new(volume_id.clone(), ancestor.id.clone());
             self.cache
                 .lock()
