@@ -56,7 +56,7 @@ use crate::client::{
     MAX_THUMBNAIL_IDS_PER_REQUEST, RevisionDraft, aggregate_outcomes, hmac_sha256,
     parse_public_link_url, reencrypt_name, validate_node_name,
 };
-use crate::crypto::{decrypt_extended_attributes_unverified, decrypt_link};
+use crate::crypto::{decrypt_extended_attributes_unverified, decrypt_link, decrypt_link_blocking};
 
 /// Nodes built at once from one batch of link details when their keys are
 /// unlocked, as in the account client.
@@ -815,7 +815,7 @@ impl ProtonDrivePublicLinkClient {
             })?;
 
         let parent_key = self.resolve_parent_key(&uid.volume_id, &details).await?;
-        let decrypted = decrypt_link(&parent_key, &details.link)?;
+        let decrypted = decrypt_link_blocking(&parent_key, &details.link).await?;
         let content_key = self.content_key(&details, &decrypted.node_key)?;
 
         // Paged: a single un-paged GET returns only the first 50 blocks, which
@@ -923,7 +923,9 @@ impl ProtonDrivePublicLinkClient {
         };
 
         let parent_key = self.resolve_parent_key(&uid.volume_id, &details).await?;
-        let node_key = decrypt_link(&parent_key, &details.link)?.node_key;
+        let node_key = decrypt_link_blocking(&parent_key, &details.link)
+            .await?
+            .node_key;
         let content_key = self.content_key(&details, &node_key)?;
 
         let (revision, blocks) = self
@@ -1154,7 +1156,9 @@ impl ProtonDrivePublicLinkClient {
             })?;
 
         let parent_key = self.resolve_parent_key(&uid.volume_id, &details).await?;
-        let node_key = decrypt_link(&parent_key, &details.link)?.node_key;
+        let node_key = decrypt_link_blocking(&parent_key, &details.link)
+            .await?
+            .node_key;
         let content_key = self.content_key(&details, &node_key)?;
 
         // The thumbnail headers ride along with the revision's block listing.
@@ -1254,7 +1258,9 @@ impl ProtonDrivePublicLinkClient {
                     let details = client.link_details(&cursor).await?;
 
                     if details.link.id == client.root_uid.link_id {
-                        let key = decrypt_link(&client.share_key, &details.link)?.node_key;
+                        let key = decrypt_link_blocking(&client.share_key, &details.link)
+                            .await?
+                            .node_key;
                         client.cache_node_key(&cursor, &key);
                         break key;
                     }
@@ -1272,7 +1278,7 @@ impl ProtonDrivePublicLinkClient {
                 // Down: each node's key unlocks the next, and every one is worth
                 // keeping — the siblings still to be listed will ask for them.
                 while let Some(details) = chain.pop() {
-                    key = decrypt_link(&key, &details.link)?.node_key;
+                    key = decrypt_link_blocking(&key, &details.link).await?.node_key;
                     client.cache_node_key(
                         &NodeUid::new(target.volume_id.clone(), details.link.id.clone()),
                         &key,

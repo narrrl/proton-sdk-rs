@@ -9,6 +9,16 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+### Changed
+
+- **Node keys unlock off the async runtime everywhere.** Resolving a parent
+  key, opening a revision, a thumbnail or a public link's node, and every
+  other path that unlocked a node key inline now runs the unlock on the
+  blocking pool, as building a node already did. The unlock runs Proton's
+  S2K, which is pure CPU; inline, a tree walk whose folder listings share one
+  task unlocked its folders one at a time on one core. On a 4-core TV box a
+  crawl spent about one core of four on it.
+
 ## [0.15.3] — 2026-12-14
 
 ### Added
