@@ -239,4 +239,70 @@ mod tests {
             .verify_detached_signature(&sig, data)
             .expect("verify detached signature");
     }
+
+    /// A post-quantum key as Proton issues it when the account turns on
+    /// post-quantum encryption: v6, ML-DSA-65+Ed25519 primary, ML-KEM-768+X25519
+    /// encryption subkey, locked with a passphrase.
+    fn post_quantum_key(primary: pgp::composed::KeyType) -> (String, Vec<u8>) {
+        use pgp::composed::{EncryptionCaps, KeyType, SecretKeyParamsBuilder, SubkeyParamsBuilder};
+        use pgp::types::KeyVersion;
+
+        let passphrase = b"address key passphrase".to_vec();
+        let pw = String::from_utf8(passphrase.clone()).unwrap();
+        let subkey = SubkeyParamsBuilder::default()
+            .version(KeyVersion::V6)
+            .key_type(KeyType::MlKem768X25519)
+            .can_encrypt(EncryptionCaps::All)
+            .passphrase(Some(pw.clone()))
+            .build()
+            .unwrap();
+        let params = SecretKeyParamsBuilder::default()
+            .version(KeyVersion::V6)
+            .key_type(primary)
+            .can_certify(true)
+            .can_sign(true)
+            .primary_user_id("pq <pq@proton.me>".into())
+            .passphrase(Some(pw))
+            .subkey(subkey)
+            .build()
+            .unwrap();
+        let key = params.generate(rand_08::thread_rng()).unwrap();
+        (key.to_armored_string(None.into()).unwrap(), passphrase)
+    }
+
+    #[test]
+    fn a_post_quantum_address_key_unlocks_decrypts_and_signs() {
+        for primary in [
+            pgp::composed::KeyType::MlDsa65Ed25519,
+            pgp::composed::KeyType::Ed25519,
+        ] {
+            let (armored, passphrase) = post_quantum_key(primary.clone());
+            let key = PrivateKey::from_armored(&armored, &passphrase)
+                .unwrap_or_else(|e| panic!("{primary:?}: unlock: {e}"));
+            assert!(!key_ids(&armored).unwrap().is_empty());
+
+            // A share or address-key token sealed to the ML-KEM subkey.
+            let sealed = key.encrypt(b"share passphrase").expect("encrypt");
+            assert_eq!(
+                decrypt_armored_with_keys(&sealed, std::slice::from_ref(&key)).expect("decrypt"),
+                b"share passphrase"
+            );
+
+            // Names and xattrs: encrypted and inline-signed by the same key.
+            let signed = key
+                .encrypt_and_sign(&key, b"name.txt", true, false)
+                .expect("encrypt and sign");
+            let ring = crate::crypto::VerificationKeyRing::from_private(&key);
+            let (plain, status) = key.decrypt_armored_verify(&signed, &ring).expect("decrypt");
+            assert!(
+                matches!(status, crate::crypto::VerificationStatus::Ok),
+                "{primary:?}"
+            );
+            assert_eq!(plain, b"name.txt");
+
+            let sig = key.sign_detached(b"manifest").expect("sign");
+            key.verify_detached_signature(&sig, b"manifest")
+                .unwrap_or_else(|e| panic!("{primary:?}: verify: {e}"));
+        }
+    }
 }

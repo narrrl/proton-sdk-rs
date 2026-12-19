@@ -9,6 +9,15 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Accounts with post-quantum encryption turned on open again.** Turning it
+  on gives the account v6 address keys with an ML-DSA-65+Ed25519 primary and
+  an ML-KEM-768+X25519 encryption subkey. rPGP was built without its `pqc`
+  feature, so it could not read those keys: they were skipped when the
+  address was unlocked, and every share or token sealed to them failed with
+  "failed to decrypt: missing key". rPGP is now built with `pqc`.
+
 ## [0.15.4] — 2026-12-15
 
 ### Changed
