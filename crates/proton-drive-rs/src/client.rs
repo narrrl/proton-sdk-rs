@@ -6076,12 +6076,6 @@ impl ProtonDriveClient {
         Ok(())
     }
 
-    /// The revision's metadata and its full, ordered block table.
-    ///
-    /// The paging, ordering and contiguity rules are identical on the visitor
-    /// path, so they live in
-    /// [`RevisionTransport::list_blocks`](crate::transport::RevisionTransport)
-    /// and this is the authenticated entry point to them.
     /// The revision that was active when this client last read the node, if it
     /// still remembers. A hint: another client may have replaced it since.
     async fn cached_active_revision(&self, uid: &NodeUid) -> Option<String> {
@@ -6093,6 +6087,12 @@ impl ProtonDriveClient {
         }
     }
 
+    /// The revision's metadata and its full, ordered block table.
+    ///
+    /// The paging, ordering and contiguity rules are identical on the visitor
+    /// path, so they live in
+    /// [`RevisionTransport::list_blocks`](crate::transport::RevisionTransport)
+    /// and this is the authenticated entry point to them.
     pub(crate) async fn fetch_revision_blocks(
         &self,
         volume_id: &VolumeId,
