@@ -1627,9 +1627,22 @@ impl ProtonDriveClient {
     ) -> Result<RevisionReader> {
         let mut timer = self.telemetry.start("open_revision");
 
-        let details = self
-            .get_link_details(&uid.volume_id, std::slice::from_ref(&uid.link_id))
-            .await?;
+        // The block table and the link details are a round trip each, and the
+        // table needs only the revision id. That is known when the caller names
+        // the revision, and usually when the node was listed before.
+        let expected = match revision_id {
+            Some(id) => Some(id.to_string()),
+            None => self.cached_active_revision(uid).await,
+        };
+        let (details, early) = with_head_start(
+            self.get_link_details(&uid.volume_id, std::slice::from_ref(&uid.link_id)),
+            expected,
+            |id| async move {
+                self.fetch_revision_blocks(&uid.volume_id, &uid.link_id, &id)
+                    .await
+            },
+        )
+        .await?;
         let detail = details
             .links
             .into_iter()
@@ -1660,9 +1673,15 @@ impl ProtonDriveClient {
         let node_key = decrypt_link_blocking(&parent_key, &link).await?.node_key;
         let content_key = node_key.decrypt_content_key(&content_key_packet)?;
 
-        let (revision, blocks) = self
-            .fetch_revision_blocks(&uid.volume_id, &uid.link_id, &revision_id)
-            .await?;
+        // The server has the last word on which revision is active: a table
+        // fetched for another one is dropped.
+        let (revision, blocks) = match early {
+            Some((id, table)) if id == revision_id => table,
+            _ => {
+                self.fetch_revision_blocks(&uid.volume_id, &uid.link_id, &revision_id)
+                    .await?
+            }
+        };
         timer.attr("block_count", blocks.len());
 
         let block_sizes = self
@@ -6057,6 +6076,17 @@ impl ProtonDriveClient {
         Ok(())
     }
 
+    /// The revision that was active when this client last read the node, if it
+    /// still remembers. A hint: another client may have replaced it since.
+    async fn cached_active_revision(&self, uid: &NodeUid) -> Option<String> {
+        match self.entities.try_get_node(uid).await.ok()??.node.kind {
+            NodeKind::File {
+                active_revision_id, ..
+            } => active_revision_id,
+            NodeKind::Folder => None,
+        }
+    }
+
     /// The revision's metadata and its full, ordered block table.
     ///
     /// The paging, ordering and contiguity rules are identical on the visitor
@@ -10101,6 +10131,22 @@ fn items_of(
         .collect()
 }
 
+/// Run `request`, and meanwhile `follow_up` for `expected`, which the answer is
+/// expected to name. Returns the follow-up with the value it was made for; one
+/// that failed is `None`, for the caller to make again when it knows better.
+async fn with_head_start<A, B, F: Future<Output = Result<B>>>(
+    request: impl Future<Output = Result<A>>,
+    expected: Option<String>,
+    follow_up: impl FnOnce(String) -> F,
+) -> Result<(A, Option<(String, B)>)> {
+    let Some(expected) = expected else {
+        return Ok((request.await?, None));
+    };
+    let early = async { Ok(follow_up(expected.clone()).await.ok()) };
+    let (answer, early) = futures::future::try_join(request, early).await?;
+    Ok((answer, early.map(|early| (expected, early))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -10129,6 +10175,60 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::{Mutex, Notify, RwLock};
+
+    #[tokio::test]
+    async fn a_head_start_runs_beside_the_request_it_guesses_at() {
+        use super::with_head_start;
+        // Each side waits for the other, so this only ends if both run at once.
+        let meet = tokio::sync::Barrier::new(2);
+        let request = async {
+            meet.wait().await;
+            Ok("details")
+        };
+        let follow_up = |id: String| {
+            let meet = &meet;
+            async move {
+                meet.wait().await;
+                Ok(format!("blocks of {id}"))
+            }
+        };
+        let both = with_head_start(request, Some("r1".into()), follow_up);
+        let both = tokio::time::timeout(std::time::Duration::from_secs(5), both);
+        let (details, early) = both.await.expect("ran one after the other").unwrap();
+        assert_eq!(details, "details");
+        assert_eq!(early, Some(("r1".into(), "blocks of r1".into())));
+    }
+
+    #[tokio::test]
+    async fn a_head_start_that_fails_is_not_the_requests_failure() {
+        use super::with_head_start;
+        let failed = || ProtonError::invalid_operation("no such revision");
+        let (details, early) = with_head_start(async { Ok(1) }, Some("gone".into()), |_| async {
+            Err::<(), _>(failed())
+        })
+        .await
+        .unwrap();
+        assert_eq!((details, early), (1, None));
+
+        // Without a guess nothing is asked early.
+        let (_, early) = with_head_start(async { Ok(1) }, None, |_| async {
+            panic!("asked for an unknown revision");
+            #[allow(unreachable_code)]
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(early.is_none());
+
+        // A failed request does not wait for the follow-up.
+        let request = async { Err::<(), _>(failed()) };
+        let never = |_| std::future::pending::<Result<(), ProtonError>>();
+        assert!(
+            with_head_start(request, Some("r".into()), never)
+                .await
+                .is_err()
+        );
+    }
 
     fn trash_page(from: usize, count: usize) -> Vec<LinkId> {
         (from..from + count)

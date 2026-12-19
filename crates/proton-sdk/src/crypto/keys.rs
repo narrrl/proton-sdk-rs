@@ -2,12 +2,15 @@
 //!
 //! rPGP decrypts with a `(key, password)` pair rather than a distinct pre-unlock
 //! step, so a [`PrivateKey`] pairs a parsed [`SignedSecretKey`] with the
-//! passphrase that unlocks it. The secret material is decrypted once at parse
-//! time (see [`PrivateKey::from_armored`]) so that each later operation does not
-//! re-run the key's S2K derivation.
+//! passphrase that unlocks it. The secret material is decrypted at most once (see
+//! [`PrivateKey::from_armored`]) so that each later operation does not re-run the
+//! key's S2K derivation.
+
+use std::sync::{Arc, OnceLock};
 
 use pgp::composed::{Deserializable, DetachedSignature, SignedSecretKey};
-use pgp::types::{KeyDetails, Password};
+use pgp::packet::SecretKey;
+use pgp::types::{KeyDetails, Password, SecretParams};
 
 use super::errors::CryptoError;
 use super::messages;
@@ -21,6 +24,8 @@ use super::messages;
 #[derive(Clone)]
 pub struct PrivateKey {
     key: SignedSecretKey,
+    /// The primary key, unlocked by the first signature. Shared by the clones.
+    signing: Arc<OnceLock<SecretKey>>,
     passphrase: Vec<u8>,
 }
 
@@ -34,6 +39,11 @@ impl PrivateKey {
     /// any walk over many nodes (each node key is unlocked to read its children).
     /// Decrypting once turns that into a one-off cost per key.
     ///
+    /// The primary key and the subkey each have a derivation of their own. Proton
+    /// keys decrypt with the subkey and sign with the primary, and most node keys
+    /// are only ever read with, so the primary waits for the first signature (see
+    /// [`signing_key`](Self::signing_key)).
+    ///
     /// This keeps the plaintext secret material resident for the key's lifetime,
     /// which is no weaker than the alternative: we hold `passphrase` alongside
     /// the locked key regardless, so the material is recoverable from memory
@@ -43,25 +53,30 @@ impl PrivateKey {
         let (mut key, _headers) = SignedSecretKey::from_string(armored)
             .map_err(|e| CryptoError::Parse(format!("secret key: {e}")))?;
 
-        // Decrypting the primary key doubles as the passphrase check the C#
-        // `Unlock` does: a wrong passphrase cannot decrypt the secret params.
-        // (A key whose material is already plain is left alone and accepted, as
-        // an `unlock` check would have been.)
-        let password = password_from_bytes(passphrase);
-        key.primary_key
-            .remove_password(&password)
-            .map_err(|e| CryptoError::Unlock(e.to_string()))?;
-
         // Subkeys are locked with the same passphrase, so this normally succeeds
         // for all of them. A subkey that resists is left locked rather than
         // failing the whole key: it still works via `password()` (just at full
         // S2K cost per use), and the primary may be all the caller needs.
+        let password = password_from_bytes(passphrase);
+        let mut passphrase_fits = false;
         for subkey in &mut key.secret_subkeys {
-            let _ = subkey.key.remove_password(&password);
+            let was_locked = matches!(subkey.key.secret_params(), SecretParams::Encrypted(_));
+            passphrase_fits |= subkey.key.remove_password(&password).is_ok() && was_locked;
+        }
+
+        // Decrypting secret params doubles as the passphrase check the C#
+        // `Unlock` does: a wrong passphrase cannot do it. Without a subkey that
+        // answered, the primary has to. (A key whose material is already plain is
+        // left alone and accepted, as an `unlock` check would have been.)
+        if !passphrase_fits {
+            key.primary_key
+                .remove_password(&password)
+                .map_err(|e| CryptoError::Unlock(e.to_string()))?;
         }
 
         Ok(Self {
             key,
+            signing: Arc::default(),
             passphrase: passphrase.to_vec(),
         })
     }
@@ -129,8 +144,22 @@ impl PrivateKey {
         super::encrypt::sign_detached(self, data)
     }
 
+    /// The whole key. Its primary may still be locked: sign with
+    /// [`signing_key`](Self::signing_key).
     pub(crate) fn key(&self) -> &SignedSecretKey {
         &self.key
+    }
+
+    /// The primary key, which signs. Unlocked by the first call.
+    ///
+    /// One that resists the passphrase is returned locked, and the signature
+    /// that asked for it reports why.
+    pub(crate) fn signing_key(&self) -> &SecretKey {
+        self.signing.get_or_init(|| {
+            let mut key = self.key.primary_key.clone();
+            let _ = key.remove_password(&self.password());
+            key
+        })
     }
 
     pub(crate) fn password(&self) -> Password {
@@ -211,6 +240,43 @@ mod tests {
             Err(CryptoError::Unlock(_)) => {}
             Err(e) => panic!("expected an unlock error, got {e:?}"),
             Ok(_) => panic!("wrong passphrase must not unlock the key"),
+        }
+    }
+
+    #[test]
+    fn only_a_signature_unlocks_the_primary_key() {
+        let node = generate_node_key().expect("generate node key");
+        let key = PrivateKey::from_armored(&node.locked_armored, &node.passphrase).unwrap();
+        let message = key.encrypt(b"name").unwrap();
+
+        assert_eq!(key.decrypt_armored_message(&message).unwrap(), b"name");
+        let primary = key.key.primary_key.secret_params();
+        assert!(matches!(primary, SecretParams::Encrypted(_)));
+        assert!(key.signing.get().is_none(), "reading needs the subkey only");
+
+        // A clone made before the first signature shares what it unlocks.
+        let clone = key.clone();
+        clone.sign_detached(b"manifest").unwrap();
+        let signing = key.signing.get().expect("unlocked by the clone");
+        assert!(matches!(signing.secret_params(), SecretParams::Plain(_)));
+    }
+
+    #[test]
+    fn a_key_without_a_locked_subkey_still_checks_its_passphrase() {
+        let node = generate_node_key().expect("generate node key");
+        let (mut key, _) = SignedSecretKey::from_string(&node.locked_armored).unwrap();
+        for subkeys in [1, 0] {
+            key.secret_subkeys.truncate(subkeys);
+            for subkey in &mut key.secret_subkeys {
+                let password = password_from_bytes(&node.passphrase);
+                subkey.key.remove_password(&password).unwrap();
+            }
+            let armored = key.to_armored_string(None.into()).unwrap();
+            assert!(PrivateKey::from_armored(&armored, &node.passphrase).is_ok());
+            assert!(matches!(
+                PrivateKey::from_armored(&armored, b"not the passphrase"),
+                Err(CryptoError::Unlock(_))
+            ));
         }
     }
 
