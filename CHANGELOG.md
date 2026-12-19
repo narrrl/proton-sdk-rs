@@ -9,6 +9,8 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+## [0.15.6] — 2026-12-19
+
 ### Changed
 
 - **Node keys that open at once.** New v4 node keys are locked with the S2K
