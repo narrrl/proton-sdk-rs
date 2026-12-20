@@ -663,3 +663,73 @@ async fn copy_node_copies_content_and_subtrees() {
 
     cleanup(client, &[top]).await;
 }
+
+/// A folder name that is taken names the folder holding it, and a move that
+/// renames a file can give it a new media type.
+#[tokio::test]
+#[ignore = "live: needs test-account credentials"]
+async fn taken_folder_names_and_moves_with_a_new_media_type() {
+    use futures::TryStreamExt;
+    use proton_drive_rs::{NodeMoveItem, existing_node};
+
+    let Some(live) = common::live_client().await else {
+        return;
+    };
+    let client = &live.client;
+    let root = client
+        .get_my_files_folder()
+        .await
+        .expect("get my-files root");
+    let top_name = format!("move-type-{}", common::unique_suffix());
+    let top = client
+        .create_folder(&root.uid, &top_name, None)
+        .await
+        .expect("create top folder");
+
+    let outcome = async {
+        let first = client
+            .create_folder(&top, "taken", None)
+            .await
+            .expect("create folder");
+        let taken = client
+            .create_folder(&top, "taken", None)
+            .await
+            .expect_err("the name is taken");
+        assert_eq!(
+            existing_node(&taken, &top.volume_id),
+            Some(first.clone()),
+            "{taken:?}"
+        );
+
+        let file = client
+            .upload_file(&top, "notes.txt", "text/plain", b"# notes")
+            .await
+            .expect("upload file");
+        let outcomes: Vec<_> = client
+            .move_nodes_streaming(
+                vec![NodeMoveItem {
+                    uid: file.clone(),
+                    target_name: Some("notes.md".into()),
+                    new_media_type: Some("text/markdown".into()),
+                }],
+                first.clone(),
+            )
+            .try_collect()
+            .await
+            .expect("move");
+        for (uid, outcome) in outcomes {
+            outcome.unwrap_or_else(|e| panic!("move {uid}: {e}"));
+        }
+        let moved = get(client, &file, "moved file").await;
+        assert_eq!(moved.name, "notes.md");
+        assert_eq!(moved.parent_uid.as_ref(), Some(&first));
+        let NodeKind::File { media_type, .. } = &moved.kind else {
+            panic!("a file");
+        };
+        assert_eq!(media_type, "text/markdown");
+    }
+    .await;
+
+    cleanup(client, &[top]).await;
+    outcome
+}

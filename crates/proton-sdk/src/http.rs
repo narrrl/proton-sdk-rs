@@ -329,7 +329,7 @@ impl ApiHttpClient {
         let blob_len = blob.len() as u64;
         let mut timer = self.telemetry().start("storage_upload");
         let Buffered { status, bytes, .. } =
-            send_retrying(&self.inner.config.retry_policy, Replay::Idempotent, || {
+            send_retrying(&self.inner.config.retry_policy, Replay::Block, || {
                 let body = reqwest::Body::from(blob.clone());
                 let part = reqwest::multipart::Part::stream_with_length(body, blob_len)
                     .file_name("blob")
@@ -941,11 +941,14 @@ enum Replay {
     /// Sending it twice changes nothing, so a connection that drops after the
     /// request left — mid-request or mid-body — is worth another attempt.
     Safe,
-    /// The request writes, but sending it again changes nothing beyond the
-    /// first: a block upload to its own storage URL. Retried on a timeout as
-    /// well as a refused or failed connection, but not after the connection
-    /// broke mid-response.
-    Idempotent,
+    /// A block upload to its own storage URL: it writes, but sending it again
+    /// changes nothing beyond the first. Retried on a timeout as well as a
+    /// refused or failed connection, but not after the connection broke
+    /// mid-response. A server timeout (408, 504) is handed straight back:
+    /// sending the block again at once would take as long again, so the
+    /// uploader retries it with fewer blocks sharing the link (TS
+    /// `retryServerTimeouts: false`, upstream `6181e20c`).
+    Block,
     /// The request may change something. Only a failure that shows the request
     /// was not acted on is retried: a failed connection, or a 408, 429, 502
     /// or 503. A timeout or a 504 may come after the server acted, and a
@@ -1100,8 +1103,9 @@ fn note_server_time(response: &reqwest::Response) {
 /// so an unsafe request is not repeated after one.
 fn is_retryable_status(status: StatusCode, replay: Replay) -> bool {
     match status.as_u16() {
-        408 | 429 | 502 | 503 => true,
-        504 => replay != Replay::Unsafe,
+        429 | 502 | 503 => true,
+        408 => replay != Replay::Block,
+        504 => !matches!(replay, Replay::Unsafe | Replay::Block),
         _ => false,
     }
 }
@@ -1199,34 +1203,38 @@ cPkUR/oysNh2DMRe+EXPKJkL
     #[test]
     fn retryable_statuses() {
         let status = |code| StatusCode::from_u16(code).unwrap();
-        for replay in [Replay::Safe, Replay::Idempotent, Replay::Unsafe] {
-            for code in [408u16, 429, 502, 503] {
+        for replay in [Replay::Safe, Replay::Block, Replay::Unsafe] {
+            for code in [429u16, 502, 503] {
                 assert!(is_retryable_status(status(code), replay));
             }
             for code in [200u16, 400, 401, 403, 404, 500] {
                 assert!(!is_retryable_status(status(code), replay));
             }
         }
+        assert!(is_retryable_status(status(408), Replay::Safe));
+        assert!(is_retryable_status(status(408), Replay::Unsafe));
         assert!(is_retryable_status(status(504), Replay::Safe));
-        assert!(is_retryable_status(status(504), Replay::Idempotent));
         assert!(!is_retryable_status(status(504), Replay::Unsafe));
+        // A block upload leaves server timeouts to the uploader.
+        assert!(!is_retryable_status(status(504), Replay::Block));
+        assert!(!is_retryable_status(status(408), Replay::Block));
     }
 
     #[test]
     fn a_write_that_timed_out_is_not_repeated() {
         // A connect failure (including a connect timeout) never reached the
         // server: always retried.
-        for replay in [Replay::Safe, Replay::Idempotent, Replay::Unsafe] {
+        for replay in [Replay::Safe, Replay::Block, Replay::Unsafe] {
             assert!(retryable_failure(true, false, false, replay));
             assert!(retryable_failure(true, true, false, replay));
         }
         // A timeout after the request went out.
         assert!(retryable_failure(false, true, false, Replay::Safe));
-        assert!(retryable_failure(false, true, false, Replay::Idempotent));
+        assert!(retryable_failure(false, true, false, Replay::Block));
         assert!(!retryable_failure(false, true, false, Replay::Unsafe));
         // The connection broke after the request went out.
         assert!(retryable_failure(false, false, true, Replay::Safe));
-        assert!(!retryable_failure(false, false, true, Replay::Idempotent));
+        assert!(!retryable_failure(false, false, true, Replay::Block));
         assert!(!retryable_failure(false, false, true, Replay::Unsafe));
     }
 

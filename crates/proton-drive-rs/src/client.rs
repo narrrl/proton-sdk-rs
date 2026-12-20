@@ -71,7 +71,8 @@ use crate::dtos::{
     PhotosVolumeShareCreation, PublicLinkSettingsDto, RemovePhotosFromAlbumRequest,
     RenameLinkRequest, ReportRecentlyAccessedItem, ReportRecentlyAccessedRequest, RevisionConflict,
     RevisionCreationRequest, RevisionCreationResponse, RevisionDto, RevisionListItemDto,
-    RevisionListResponse, RevisionMetadataResponse, RevisionUpdateRequest, ShareInvitationDto,
+    RevisionListResponse, RevisionMetadataResponse, RevisionThumbnailListRequest,
+    RevisionThumbnailListResponse, RevisionUpdateRequest, ShareInvitationDto,
     ShareInvitationsResponse, ShareMembersResponse, ShareMembershipSummaryDto, ShareResponse,
     ShareTargetType, ShareUrlDto, ShareUrlsResponse, SharedAlbumsResponse, SharedByMeResponse,
     SharedWithMeResponse, SmallFileUploadMetadataRequest, SmallRevisionUploadMetadataRequest,
@@ -88,7 +89,8 @@ use crate::node::{
     ThumbnailType, TrashedNode,
 };
 use crate::photos::{
-    AlbumItem, PhotoTag, PhotoTagsUpdate, PhotoUploadMetadata, PhotosTimelineItem,
+    AlbumItem, PhotoDuplicateMatch, PhotoDuplicateMatchType, PhotoDuplicateQuery,
+    PhotoDuplicateResult, PhotoTag, PhotoTagsUpdate, PhotoUploadMetadata, PhotosTimelineItem,
 };
 use crate::revision::{
     BlockTargets, MAX_CONCURRENT_BLOCK_DOWNLOADS, Revision, RevisionReader,
@@ -349,6 +351,10 @@ const CONTEXT_SHARE_CACHE_CAP: usize = 512;
 /// retries, or falls back from a thumbnail to a preview; a miss repeats the
 /// link and revision requests.
 const THUMBNAIL_TARGET_CACHE_CAP: usize = 4096;
+
+/// Thumbnails one batch of [`ProtonDriveClient::enumerate_thumbnails`]
+/// downloads at once.
+const THUMBNAIL_DOWNLOAD_CONCURRENCY: usize = 8;
 
 /// What fetching a file's thumbnails needs: its content key and the
 /// thumbnail block ids of its active revision, by thumbnail type.
@@ -2104,14 +2110,16 @@ impl ProtonDriveClient {
 
     /// Batch-download the thumbnails of `uids` of the given `thumbnail_type`.
     ///
-    /// Mirrors C# `FileOperations.EnumerateThumbnailsAsync`: groups files by
-    /// volume, resolves each file's content key + thumbnail block id, resolves
-    /// block ids to download URLs in batches of up to 30
-    /// (`MaxThumbnailIdsPerRequest`), then fetches + decrypts each. Per-file
+    /// Mirrors C# `FileOperations.EnumerateThumbnailsAsync` since upstream
+    /// `38d36aa2`: files are grouped by volume, and for each batch of up to
+    /// [`MAX_BATCH_COUNT`] one link-details request gives every file's content
+    /// key and active revision, then one `POST volumes/{vid}/revisions/thumbnails`
+    /// resolves those revisions' thumbnails to download URLs. The thumbnails
+    /// are then fetched [`THUMBNAIL_DOWNLOAD_CONCURRENCY`] at a time. Per-file
     /// failures (node missing, not a file, no thumbnail of the requested type,
     /// download/decrypt error) are reported in the returned [`FileThumbnail`]
-    /// rather than aborting the batch. Returned order is not guaranteed to match
-    /// the input order.
+    /// rather than aborting the batch. Returned order is not guaranteed to
+    /// match the input order, and a uid listed twice is reported once.
     pub async fn enumerate_thumbnails(
         &self,
         uids: &[NodeUid],
@@ -2134,7 +2142,8 @@ impl ProtonDriveClient {
         // Group link ids by volume, preserving first-seen volume order.
         let mut volume_order: Vec<VolumeId> = Vec::new();
         let mut by_volume: HashMap<VolumeId, Vec<LinkId>> = HashMap::new();
-        for uid in uids {
+        let mut seen: HashSet<&NodeUid> = HashSet::with_capacity(uids.len());
+        for uid in uids.iter().filter(|uid| seen.insert(*uid)) {
             by_volume
                 .entry(uid.volume_id.clone())
                 .or_insert_with(|| {
@@ -2146,121 +2155,130 @@ impl ProtonDriveClient {
 
         for volume_id in volume_order {
             let link_ids = by_volume.remove(&volume_id).unwrap_or_default();
-
-            // thumbnail_id -> (file uid, content key) for files that have one.
-            let mut targets: HashMap<String, (NodeUid, ContentKey)> = HashMap::new();
-            for link_id in link_ids {
-                let uid = NodeUid::new(volume_id.clone(), link_id);
-                match self
-                    .file_thumbnail_target(&uid, thumbnail_type, for_photos)
-                    .await
-                {
-                    Ok((content_key, Some(thumbnail_id))) => {
-                        targets.insert(thumbnail_id, (uid, content_key));
-                    }
-                    Ok((_, None)) => {
-                        let msg = format!("node {uid} has no thumbnail of the requested type");
-                        results.push(FileThumbnail::err(uid, ProtonError::invalid_operation(msg)));
-                    }
-                    Err(e) => results.push(FileThumbnail::err(uid, e)),
-                }
-            }
-
-            let thumbnail_ids: Vec<String> = targets.keys().cloned().collect();
-            for chunk in thumbnail_ids.chunks(MAX_THUMBNAIL_IDS_PER_REQUEST) {
-                let response: ThumbnailBlockListResponse = match self
-                    .http
-                    .post_query(
-                        &format!("volumes/{volume_id}/thumbnails"),
-                        &ThumbnailBlockListRequest {
-                            thumbnail_ids: chunk.to_vec(),
-                        },
-                    )
-                    .await
-                {
-                    Ok(response) => response,
-                    Err(e) => {
-                        // The whole chunk request failed; report each file in it.
-                        for id in chunk {
-                            if let Some((uid, _)) = targets.remove(id) {
-                                let msg = format!("resolve thumbnail blocks: {e}");
-                                results.push(FileThumbnail::err(
-                                    uid,
-                                    ProtonError::invalid_operation(msg),
-                                ));
-                            }
-                        }
-                        continue;
-                    }
-                };
-
-                let mut processed: std::collections::HashSet<String> =
-                    std::collections::HashSet::new();
-                for block in response.blocks {
-                    processed.insert(block.thumbnail_id.clone());
-                    let Some((uid, content_key)) = targets.remove(&block.thumbnail_id) else {
-                        continue;
-                    };
-                    let downloaded = match self
-                        .http
-                        .get_storage_blob(&block.bare_url, &block.token)
-                        .await
-                    {
-                        Ok(ciphertext) => content_key
-                            .decrypt_thumbnail(&ciphertext)
-                            .map_err(ProtonError::from),
-                        Err(e) => Err(e),
-                    };
-                    results.push(match downloaded {
-                        Ok(bytes) => FileThumbnail::ok(uid, bytes),
-                        Err(e) => FileThumbnail::err(uid, e),
-                    });
-                }
-                for err in response.errors {
-                    if let Some((uid, _)) = targets.remove(&err.thumbnail_id) {
-                        processed.insert(err.thumbnail_id);
-                        results.push(FileThumbnail::err(
-                            uid,
-                            ProtonError::invalid_operation(err.error),
-                        ));
-                    }
-                }
-                for id in chunk {
-                    if processed.contains(id) {
-                        continue;
-                    }
-                    if let Some((uid, _)) = targets.remove(id) {
-                        results.push(FileThumbnail::err(
-                            uid,
-                            ProtonError::invalid_operation("thumbnail not found".to_string()),
-                        ));
-                    }
-                }
+            for chunk in link_ids.chunks(MAX_BATCH_COUNT) {
+                self.enumerate_thumbnail_batch(
+                    &volume_id,
+                    chunk,
+                    thumbnail_type,
+                    for_photos,
+                    &mut results,
+                )
+                .await;
             }
         }
 
         Ok(results)
     }
 
-    /// Resolve a file's content key and the block id of its thumbnail of
-    /// `thumbnail_type` (if any), routing lookups to the photos endpoint when
-    /// `for_photos`. The content key decrypts the thumbnail block (same session
-    /// key / block format as content blocks); the id resolves to a download URL
-    /// via `POST volumes/{vid}/thumbnails`.
-    async fn file_thumbnail_target(
+    /// One batch of [`enumerate_thumbnails_ctx`](Self::enumerate_thumbnails_ctx):
+    /// up to [`MAX_BATCH_COUNT`] files on one volume, every outcome pushed to
+    /// `results`.
+    async fn enumerate_thumbnail_batch(
         &self,
-        uid: &NodeUid,
+        volume_id: &VolumeId,
+        link_ids: &[LinkId],
         thumbnail_type: ThumbnailType,
         for_photos: bool,
-    ) -> Result<(ContentKey, Option<String>)> {
-        let targets = self.thumbnail_targets(uid, for_photos).await?;
-        let wanted = thumbnail_type.as_i32();
-        let thumbnail_id = targets
-            .ids
-            .iter()
-            .find(|(kind, _)| *kind == wanted)
-            .map(|(_, id)| id.clone());
-        Ok((targets.content_key, thumbnail_id))
+        results: &mut Vec<FileThumbnail>,
+    ) {
+        let uid_of = |link_id: &LinkId| NodeUid::new(volume_id.clone(), link_id.clone());
+        let fail_all = |results: &mut Vec<FileThumbnail>, uids: Vec<NodeUid>, what: String| {
+            for uid in uids {
+                let error = ProtonError::invalid_operation(what.clone());
+                results.push(FileThumbnail::err(uid, error));
+            }
+        };
+
+        let details = match self
+            .get_link_details_ctx(volume_id, link_ids, for_photos)
+            .await
+        {
+            Ok(details) => details,
+            Err(e) => {
+                let uids = link_ids.iter().map(uid_of).collect();
+                fail_all(results, uids, format!("read file details: {e}"));
+                return;
+            }
+        };
+
+        // revision id -> (file uid, content key)
+        let mut targets: HashMap<String, (NodeUid, ContentKey)> = HashMap::new();
+        let mut listed: HashSet<LinkId> = HashSet::with_capacity(link_ids.len());
+        for detail in details.links {
+            let uid = uid_of(&detail.link.id);
+            listed.insert(detail.link.id.clone());
+            match self.file_content_key(&uid, detail, for_photos).await {
+                Ok((revision_id, content_key, _)) => {
+                    targets.insert(revision_id, (uid, content_key));
+                }
+                Err(e) => results.push(FileThumbnail::err(uid, e)),
+            }
+        }
+        for link_id in link_ids.iter().filter(|id| !listed.contains(*id)) {
+            let uid = uid_of(link_id);
+            let error = ProtonError::invalid_operation(format!("file {uid} not found"));
+            results.push(FileThumbnail::err(uid, error));
+        }
+        if targets.is_empty() {
+            return;
+        }
+
+        let request = RevisionThumbnailListRequest {
+            revision_ids: targets.keys().cloned().collect(),
+            thumbnail_type: thumbnail_type.as_i32(),
+        };
+        let path = format!("volumes/{volume_id}/revisions/thumbnails");
+        let response: RevisionThumbnailListResponse =
+            match self.http.post_query(&path, &request).await {
+                Ok(response) => response,
+                Err(e) => {
+                    let uids = targets.into_values().map(|(uid, _)| uid).collect();
+                    fail_all(results, uids, format!("resolve thumbnail blocks: {e}"));
+                    return;
+                }
+            };
+
+        for error in response.errors {
+            if let Some((uid, _)) = targets.remove(&error.revision_id) {
+                let error = ProtonError::invalid_operation(error.error);
+                results.push(FileThumbnail::err(uid, error));
+            }
+        }
+        let downloads: Vec<_> = response
+            .blocks
+            .into_iter()
+            .filter_map(|block| {
+                let (uid, content_key) = targets.remove(&block.revision_id)?;
+                Some((uid, content_key, block))
+            })
+            .collect();
+        let http = &self.http;
+        let fetched: Vec<FileThumbnail> = stream::iter(downloads)
+            .map(|(uid, content_key, block)| async move {
+                let downloaded = match http.get_storage_blob(&block.bare_url, &block.token).await {
+                    Ok(ciphertext) => content_key
+                        .decrypt_thumbnail(&ciphertext)
+                        .map_err(ProtonError::from),
+                    Err(e) => Err(e),
+                };
+                match downloaded {
+                    Ok(bytes) => FileThumbnail::ok(uid, bytes),
+                    Err(e) => FileThumbnail::err(uid, e),
+                }
+            })
+            .buffer_unordered(THUMBNAIL_DOWNLOAD_CONCURRENCY)
+            .collect()
+            .await;
+        results.extend(fetched);
+
+        // A revision the server neither resolved nor refused has no thumbnail
+        // of this type.
+        for (uid, _) in targets.into_values() {
+            let error = ProtonError::invalid_operation(format!(
+                "node {uid} has no thumbnail of the requested type"
+            ));
+            results.push(FileThumbnail::err(uid, error));
+        }
     }
 
     /// Look up a file's content key and the thumbnail ids of its active
@@ -2279,6 +2297,35 @@ impl ProtonDriveClient {
             .into_iter()
             .next()
             .ok_or_else(|| ProtonError::invalid_operation(format!("file {uid} not found")))?;
+        let (revision_id, content_key, revision_thumbnails) =
+            self.file_content_key(uid, detail, for_photos).await?;
+
+        let listed = |thumbnails: &[ThumbnailDto]| -> Vec<(i32, String)> {
+            thumbnails
+                .iter()
+                .filter_map(|t| Some((t.thumbnail_type, t.id.clone()?)))
+                .collect()
+        };
+        let mut ids = listed(&revision_thumbnails);
+        if ids.is_empty() {
+            // The revision's thumbnail headers carry the block ids.
+            let (revision, _blocks) = self
+                .fetch_revision_blocks(&uid.volume_id, &uid.link_id, &revision_id)
+                .await?;
+            ids = listed(&revision.thumbnails);
+        }
+        Ok(ThumbnailTargets { content_key, ids })
+    }
+
+    /// A file's active revision id, its content key and the thumbnails its
+    /// listing names, from its link details. The content key decrypts the
+    /// thumbnail blocks (same session key and block format as content blocks).
+    async fn file_content_key(
+        &self,
+        uid: &NodeUid,
+        detail: LinkDetailsDto,
+        for_photos: bool,
+    ) -> Result<(String, ContentKey, Vec<ThumbnailDto>)> {
         let link = detail.link;
         let file = detail
             .file
@@ -2301,22 +2348,7 @@ impl ProtonDriveClient {
             .await?;
         let node_key = decrypt_link_blocking(&parent_key, &link).await?.node_key;
         let content_key = node_key.decrypt_content_key(&content_key_packet)?;
-
-        let listed = |thumbnails: &[ThumbnailDto]| -> Vec<(i32, String)> {
-            thumbnails
-                .iter()
-                .filter_map(|t| Some((t.thumbnail_type, t.id.clone()?)))
-                .collect()
-        };
-        let mut ids = listed(&revision_thumbnails);
-        if ids.is_empty() {
-            // The revision's thumbnail headers carry the block ids.
-            let (revision, _blocks) = self
-                .fetch_revision_blocks(&uid.volume_id, &uid.link_id, &revision_id)
-                .await?;
-            ids = listed(&revision.thumbnails);
-        }
-        Ok(ThumbnailTargets { content_key, ids })
+        Ok((revision_id, content_key, revision_thumbnails))
     }
 
     /// Which of `uids` have no thumbnail at all on their active revision,
@@ -3184,6 +3216,9 @@ impl ProtonDriveClient {
     /// generate a node key plus the folder's own child-name hash key, encrypt
     /// and sign the name/passphrase/hash-key to the parent (the hash key to the
     /// folder's own node key), then POST the folder. Live validation pending.
+    ///
+    /// A taken name fails with [`ResponseCode::AlreadyExists`]; pass the error
+    /// to [`existing_node`] for the node that holds it.
     pub async fn create_folder(
         &self,
         parent_uid: &NodeUid,
@@ -3560,6 +3595,7 @@ impl ProtonDriveClient {
             .map(|uid| NodeMoveItem {
                 uid: uid.clone(),
                 target_name: None,
+                new_media_type: None,
             })
             .collect();
         let mut outcomes: HashMap<NodeUid, Result<()>> = self
@@ -3680,9 +3716,18 @@ impl ProtonDriveClient {
             .map(|item| item.uid.link_id.clone())
             .collect();
         let mut links: HashMap<LinkId, LinkDto> = HashMap::with_capacity(link_ids.len());
+        // Proton documents, whose media type a move must keep.
+        let mut documents: HashSet<LinkId> = HashSet::new();
         for chunk in link_ids.chunks(MAX_BATCH_COUNT) {
             let details = self.get_link_details(&run.parent.volume_id, chunk).await?;
             for detail in details.links {
+                if detail
+                    .file
+                    .as_ref()
+                    .is_some_and(|file| is_proton_document(&file.media_type))
+                {
+                    documents.insert(detail.link.id.clone());
+                }
                 links.insert(detail.link.id.clone(), detail.link);
             }
         }
@@ -3718,6 +3763,11 @@ impl ProtonDriveClient {
                     name_hash: parts.name_hash,
                     original_hash: parts.original_hash,
                     passphrase_signature: parts.anonymous_signature.clone(),
+                    media_type: move_media_type(
+                        link,
+                        documents.contains(&link.id),
+                        item.new_media_type.as_deref(),
+                    ),
                 },
                 anonymous: parts.anonymous_signature.is_some(),
                 source_parent: link.parent_id.clone(),
@@ -6589,6 +6639,13 @@ impl ProtonDriveClient {
                 items.push(PhotosTimelineItem {
                     uid: NodeUid::new(volume_id.clone(), photo.id.clone()),
                     capture_time: photo.capture_time,
+                    active_revision_id: photo.revision_id.clone(),
+                    tags: photo.tags.as_ref().map(|tags| {
+                        tags.iter()
+                            .copied()
+                            .filter_map(PhotoTag::from_raw)
+                            .collect()
+                    }),
                 });
             }
 
@@ -6750,6 +6807,148 @@ impl ProtonDriveClient {
         }
 
         Ok(out)
+    }
+
+    /// See [`ProtonPhotosClient::find_duplicate_matches`](crate::ProtonPhotosClient::find_duplicate_matches).
+    pub(crate) async fn find_photo_duplicate_matches<F, Fut>(
+        &self,
+        queries: &[PhotoDuplicateQuery],
+        match_types: &[PhotoDuplicateMatchType],
+        mut content_sha1: F,
+    ) -> Result<Vec<PhotoDuplicateResult>>
+    where
+        F: FnMut(&str) -> Fut,
+        Fut: std::future::Future<Output = Result<String>>,
+    {
+        /// Name hashes per duplicates request.
+        const DUPLICATE_BATCH: usize = 150;
+
+        if match_types.is_empty() {
+            return Err(ProtonError::invalid_operation(
+                "at least one duplicate match type is required",
+            ));
+        }
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !self.ensure_photos().await? {
+            return Err(ProtonError::invalid_operation(
+                "account has no photos volume",
+            ));
+        }
+        let photos_root = self
+            .cache
+            .lock()
+            .await
+            .photos_root
+            .clone()
+            .expect("ensure_photos populated the photos root");
+        let root_key = self.folder_node_key(&photos_root).await?;
+        let hash_key = self
+            .parent_hash_key_ctx(&photos_root, &root_key, true)
+            .await?;
+        let volume_id = &photos_root.volume_id;
+
+        // Queries that share a name share its name hash and its candidates.
+        let mut positions: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut name_hashes: Vec<String> = Vec::new();
+        for (index, query) in queries.iter().enumerate() {
+            let name_hash = hex::encode(hmac_sha256(&hash_key, query.name.as_bytes()));
+            positions
+                .entry(name_hash.clone())
+                .or_insert_with(|| {
+                    name_hashes.push(name_hash.clone());
+                    Vec::new()
+                })
+                .push(index);
+        }
+
+        let mut out: Vec<Option<Result<Vec<PhotoDuplicateMatch>>>> =
+            (0..queries.len()).map(|_| None).collect();
+        for chunk in name_hashes.chunks(DUPLICATE_BATCH) {
+            let path = format!("volumes/{volume_id}/photos/duplicates");
+            let response: FindPhotoDuplicatesResponse = self
+                .http
+                .post_query(
+                    &path,
+                    &FindPhotoDuplicatesRequest {
+                        name_hashes: chunk.to_vec(),
+                    },
+                )
+                .await?;
+
+            // name hash -> the unfinished uploads and the candidates with a
+            // content hash that carry it
+            let mut found: HashMap<String, NameCandidates> = HashMap::new();
+            for remote in &response.duplicate_hashes {
+                let Some(name_hash) = remote.name_hash.as_deref().filter(|h| !h.is_empty()) else {
+                    continue;
+                };
+                let Some(found_match) = duplicate_match(remote, volume_id) else {
+                    tracing::warn!(
+                        link_state = ?remote.link_state,
+                        "skipped a remote photo with an unknown link state or no link id"
+                    );
+                    continue;
+                };
+                if !match_types.contains(&found_match.match_type()) {
+                    continue;
+                }
+                let entry = found.entry(name_hash.to_ascii_lowercase()).or_default();
+                if matches!(
+                    found_match,
+                    PhotoDuplicateMatch::Timeline {
+                        is_unfinished_upload: true,
+                        ..
+                    }
+                ) {
+                    entry.0.push(found_match);
+                } else if let Some(content_hash) = remote.known_content_hash() {
+                    // Without a content hash a photo can never match on content.
+                    entry
+                        .1
+                        .push((found_match, content_hash.to_ascii_lowercase()));
+                }
+            }
+
+            for name_hash in chunk {
+                let (drafts, candidates) = found.remove(name_hash).unwrap_or_default();
+                for &index in &positions[name_hash] {
+                    let query = &queries[index];
+                    let mut matches = drafts.clone();
+                    if !candidates.is_empty() {
+                        // Only hash the content once a name is known to match.
+                        let sha1_hex = match content_sha1(&query.query_id).await {
+                            Ok(sha1_hex) => sha1_hex,
+                            Err(e) => {
+                                out[index] = Some(Err(e));
+                                continue;
+                            }
+                        };
+                        let content_hash = hex::encode(hmac_sha256(
+                            &hash_key,
+                            sha1_hex.to_ascii_lowercase().as_bytes(),
+                        ));
+                        matches.extend(
+                            candidates
+                                .iter()
+                                .filter(|(_, hash)| *hash == content_hash)
+                                .map(|(found_match, _)| found_match.clone()),
+                        );
+                    }
+                    out[index] = Some(Ok(matches));
+                }
+            }
+        }
+
+        Ok(queries
+            .iter()
+            .zip(out)
+            .map(|(query, matches)| PhotoDuplicateResult {
+                query_id: query.query_id.clone(),
+                matches: matches.unwrap_or_else(|| Ok(Vec::new())),
+            })
+            .collect())
     }
 
     /// Which of `names` any *active* photo on the volume already carries.
@@ -7672,6 +7871,7 @@ impl ProtonDriveClient {
                 items.push(AlbumItem {
                     uid: NodeUid::new(album_uid.volume_id.clone(), photo.id.clone()),
                     capture_time: photo.capture_time,
+                    active_revision_id: photo.revision_id.clone(),
                 });
             }
 
@@ -9075,6 +9275,22 @@ pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
+/// The node that already holds the name, when `error` is an `AlreadyExists`
+/// (2500) answer that names it: from creating a folder or a file, or from
+/// creating a revision. `volume_id` is the volume of the folder the name was
+/// asked for. Mirrors C# `NodeWithSameNameExistsException.ConflictingNodeUid`,
+/// which folder creation reports too since upstream `66531ca1`.
+pub fn existing_node(error: &ProtonError, volume_id: &VolumeId) -> Option<NodeUid> {
+    let ProtonError::Api(error) = error else {
+        return None;
+    };
+    if error.code != ResponseCode::AlreadyExists {
+        return None;
+    }
+    let conflict: RevisionConflict = serde_json::from_value(error.details.clone()?).ok()?;
+    Some(NodeUid::new(volume_id.clone(), conflict.link_id?))
+}
+
 /// Whether `media_type` is one of Proton's own documents, such as a Proton
 /// Docs document or sheet, whose content is not a file revision.
 pub fn is_proton_document(media_type: &str) -> bool {
@@ -9822,16 +10038,18 @@ async fn upload_one_block(
         if attempt >= MAX_BLOCK_UPLOAD_ATTEMPTS {
             return Err(error);
         }
+        let timed_out = is_upload_timeout(&error);
         // A permanent rejection of the revision (C# `RetryPolicy.IsRetriable`)
         // fails the same way on every replay, so it ends the transfer here
         // rather than spending the remaining attempts on it. 404 stays
         // retriable: it is how an expired upload token arrives, and the branch
-        // below re-mints one.
-        if !error.is_retriable() {
+        // below re-mints one. A server timeout is never final, though 499
+        // is a 4xx: the block gets through once fewer share the link.
+        if !timed_out && !error.is_retriable() {
             return Err(error);
         }
 
-        if is_upload_timeout(&error) {
+        if timed_out {
             downshifted.store(true, Ordering::Relaxed);
         } else if is_expired_upload_token(&error)
             && let Some(request) = request.as_ref()
@@ -9854,6 +10072,47 @@ async fn upload_one_block(
     }
 }
 
+/// The remote photos with one name: unfinished uploads, which match on the
+/// name alone, and the others with their content hash.
+type NameCandidates = (Vec<PhotoDuplicateMatch>, Vec<(PhotoDuplicateMatch, String)>);
+
+/// What one photo the duplicates endpoint names is (C# `PhotoOperations.ToMatch`):
+/// a draft is an unfinished upload, an active link a timeline photo, and a
+/// trashed link or one with no state a removed photo. `None` for a state this
+/// SDK does not know, or a draft or active photo without a link id.
+fn duplicate_match(
+    remote: &crate::dtos::FoundPhotoDuplicateDto,
+    volume_id: &VolumeId,
+) -> Option<PhotoDuplicateMatch> {
+    let uid = remote
+        .link_id
+        .as_ref()
+        .map(|link_id| NodeUid::new(volume_id.clone(), link_id.clone()));
+    match remote.link_state {
+        Some(0) => Some(PhotoDuplicateMatch::Timeline {
+            uid: uid?,
+            is_unfinished_upload: true,
+            client_uid: remote.client_uid.clone(),
+        }),
+        Some(1) => Some(PhotoDuplicateMatch::Timeline {
+            uid: uid?,
+            is_unfinished_upload: false,
+            client_uid: None,
+        }),
+        Some(2) | None => Some(PhotoDuplicateMatch::Removed { uid }),
+        Some(_) => None,
+    }
+}
+
+/// The media type a move sends for `link` (C# `NodeMoveOperation.ToApiRequest`):
+/// only a file takes one, and an empty one leaves the current type, since the
+/// API rejects an empty `MIMEType`. A Proton document keeps its own: its media
+/// type is what makes it a document.
+fn move_media_type(link: &LinkDto, is_document: bool, requested: Option<&str>) -> Option<String> {
+    let requested = requested.filter(|media_type| !media_type.is_empty())?;
+    (link.link_type == 2 && !is_document).then(|| requested.to_string())
+}
+
 /// The storage host no longer knows this upload token — the block has to be
 /// re-prepared before it can be retried (TS `uploadBlock`'s `NOT_FOUND` branch).
 fn is_expired_upload_token(error: &ProtonError) -> bool {
@@ -9864,9 +10123,15 @@ fn is_expired_upload_token(error: &ProtonError) -> bool {
 }
 
 /// The upload ran out of time rather than failing outright, which TS treats as a
-/// signal that the link cannot carry the current concurrency.
+/// signal that the link cannot carry the current concurrency: our own timeout,
+/// or the storage cutting a slow upload with 408, 499 or 504 (TS
+/// `isServerTimeoutStatusCode`, upstream `6181e20c`).
 fn is_upload_timeout(error: &ProtonError) -> bool {
-    matches!(error, ProtonError::Transport(e) if e.is_timeout())
+    match error {
+        ProtonError::Transport(e) => e.is_timeout(),
+        ProtonError::Api(e) => matches!(e.http_status, 408 | 499 | 504),
+        _ => false,
+    }
 }
 
 /// Run a request that may change node context shares.
@@ -10172,13 +10437,13 @@ mod tests {
         CONTEXT_SHARE_CACHE_CAP, DriveCache, DriveEvent, FOLDER_KEY_CACHE_CAP,
         MAX_NODE_NAME_LENGTH, NodeAction, ParentKeyId, TRASH_PAGE_SIZE, TrashPages,
         aggregate_outcomes, alternate_file_names, alternate_folder_names, assemble_manifest,
-        context_share_path, drive_items, has_active_regular_volume, is_expired_upload_token,
-        is_listable_revision_state, is_upload_timeout, join_node_path, missing_related_links,
-        path_segments, photos_only_in_album, read_ahead, record_transfer_outcome,
-        resolve_parent_keys, run_context_share_mutation, share_membership_from_dto, shared_items,
-        small_upload_applicable, small_upload_body, small_upload_content_budget,
-        small_upload_should_fall_back, split_link_password, take_block_target,
-        take_thumbnail_target, to_drive_event, validate_node_name,
+        context_share_path, drive_items, duplicate_match, existing_node, has_active_regular_volume,
+        is_expired_upload_token, is_listable_revision_state, is_upload_timeout, join_node_path,
+        missing_related_links, move_media_type, path_segments, photos_only_in_album, read_ahead,
+        record_transfer_outcome, resolve_parent_keys, run_context_share_mutation,
+        share_membership_from_dto, shared_items, small_upload_applicable, small_upload_body,
+        small_upload_content_budget, small_upload_should_fall_back, split_link_password,
+        take_block_target, take_thumbnail_target, to_drive_event, validate_node_name,
     };
     use crate::dtos::{
         AggregateLinksResponse, BlockUploadTarget, LinkDetailsDto, LinkDto, LinkIdResponsePair,
@@ -11167,7 +11432,20 @@ mod tests {
         assert!(!is_expired_upload_token(&ProtonError::invalid_operation(
             "boom"
         )));
-        assert!(!is_upload_timeout(&api_error(ResponseCode::Success, 504)));
+        assert!(!is_upload_timeout(&api_error(ResponseCode::Success, 500)));
+        assert!(!is_upload_timeout(&api_error(ResponseCode::Success, 422)));
+    }
+
+    #[test]
+    fn a_storage_timeout_slows_the_upload_down_instead_of_failing_it() {
+        for status in [408, 499, 504] {
+            assert!(
+                is_upload_timeout(&api_error(ResponseCode::Success, status)),
+                "{status}"
+            );
+        }
+        // 499 alone would end the upload as a 4xx.
+        assert!(!api_error(ResponseCode::Success, 499).is_retriable());
     }
 
     #[test]
@@ -11301,6 +11579,100 @@ mod tests {
         assert!(!small_upload_should_fall_back(
             &ProtonError::invalid_operation("bug")
         ));
+    }
+
+    #[test]
+    fn a_move_sends_a_new_media_type_only_for_a_file() {
+        let mut link = key_test_link("node", Some("parent")).link;
+        let markdown = Some("text/markdown");
+        assert_eq!(move_media_type(&link, false, markdown), None, "folder");
+        link.link_type = 2;
+        assert_eq!(
+            move_media_type(&link, false, markdown).as_deref(),
+            Some("text/markdown")
+        );
+        assert_eq!(
+            move_media_type(&link, false, Some("")),
+            None,
+            "empty keeps the type"
+        );
+        assert_eq!(move_media_type(&link, false, None), None);
+        assert_eq!(
+            move_media_type(&link, true, markdown),
+            None,
+            "a document keeps its type"
+        );
+    }
+
+    #[test]
+    fn a_taken_name_names_the_node_that_holds_it() {
+        let volume = VolumeId::new("vol");
+        let taken = ProtonError::Api(ProtonApiError {
+            code: ResponseCode::AlreadyExists,
+            http_status: 422,
+            message: "A file or folder with that name already exists".into(),
+            details: Some(serde_json::json!({ "ConflictLinkID": "holder" })),
+        });
+        assert_eq!(
+            existing_node(&taken, &volume),
+            Some(NodeUid::new(volume.clone(), LinkId::new("holder")))
+        );
+        // Another error, or one without details, names nothing.
+        assert_eq!(
+            existing_node(&api_error(ResponseCode::AlreadyExists, 422), &volume),
+            None
+        );
+        let other = ProtonError::Api(ProtonApiError {
+            code: ResponseCode::DoesNotExist,
+            http_status: 422,
+            message: String::new(),
+            details: Some(serde_json::json!({ "ConflictLinkID": "holder" })),
+        });
+        assert_eq!(existing_node(&other, &volume), None);
+    }
+
+    #[test]
+    fn duplicate_candidates_are_told_apart_by_link_state() {
+        use crate::photos::PhotoDuplicateMatch;
+        let volume = VolumeId::new("vol");
+        let remote = |state: Option<i32>, link: Option<&str>| {
+            serde_json::from_value::<crate::dtos::FoundPhotoDuplicateDto>(serde_json::json!({
+                "Hash": "aa",
+                "ContentHash": "bb",
+                "LinkState": state,
+                "ClientUID": "client-1",
+                "LinkID": link,
+            }))
+            .unwrap()
+        };
+        let uid = NodeUid::new(volume.clone(), LinkId::new("l"));
+        assert_eq!(
+            duplicate_match(&remote(Some(0), Some("l")), &volume),
+            Some(PhotoDuplicateMatch::Timeline {
+                uid: uid.clone(),
+                is_unfinished_upload: true,
+                client_uid: Some("client-1".into()),
+            })
+        );
+        assert_eq!(
+            duplicate_match(&remote(Some(1), Some("l")), &volume),
+            Some(PhotoDuplicateMatch::Timeline {
+                uid: uid.clone(),
+                is_unfinished_upload: false,
+                client_uid: None,
+            })
+        );
+        assert_eq!(
+            duplicate_match(&remote(Some(2), Some("l")), &volume),
+            Some(PhotoDuplicateMatch::Removed { uid: Some(uid) })
+        );
+        assert_eq!(
+            duplicate_match(&remote(None, None), &volume),
+            Some(PhotoDuplicateMatch::Removed { uid: None }),
+            "a deleted photo has no link"
+        );
+        assert_eq!(duplicate_match(&remote(Some(1), None), &volume), None);
+        assert_eq!(duplicate_match(&remote(Some(7), Some("l")), &volume), None);
     }
 
     /// A folder link with only the fields parent-key resolution reads.

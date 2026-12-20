@@ -165,8 +165,7 @@ impl FoundPhotoDuplicateDto {
     }
 }
 
-/// One timeline entry (C# `TimelinePhotoDto`). Only the id + capture time are
-/// consumed; the remaining fields are kept for wire fidelity.
+/// One timeline entry (C# `TimelinePhotoDto`).
 #[derive(Debug, Deserialize)]
 pub struct TimelinePhotoDto {
     #[serde(rename = "LinkID")]
@@ -177,6 +176,12 @@ pub struct TimelinePhotoDto {
     pub name_hash: Option<String>,
     #[serde(rename = "ContentHash")]
     pub content_hash: Option<String>,
+    /// The photo's active revision.
+    #[serde(rename = "RevisionID", default)]
+    pub revision_id: Option<String>,
+    /// Tag discriminants; absent or `null` means the server did not say.
+    #[serde(rename = "Tags", default)]
+    pub tags: Option<Vec<i32>>,
 }
 
 /// `GET volumes/{vid}/trash` response. Trashed links are grouped by the share
@@ -389,6 +394,9 @@ pub struct AlbumItemDto {
     pub id: LinkId,
     #[serde(rename = "CaptureTime", default, deserialize_with = "null_as_default")]
     pub capture_time: i64,
+    /// The photo's active revision.
+    #[serde(rename = "RevisionID", default)]
+    pub revision_id: Option<String>,
 }
 
 /// `GET photos/albums/shared-with-me` — albums other users share with us. Unlike
@@ -973,6 +981,50 @@ pub struct ThumbnailBlockError {
     pub code: i32,
 }
 
+/// `POST volumes/{vid}/revisions/thumbnails` request: resolve the thumbnails of
+/// one type of up to 150 revisions to download URLs (C#
+/// `RevisionThumbnailListRequest`, upstream `38d36aa2`).
+#[derive(Debug, Serialize)]
+pub struct RevisionThumbnailListRequest {
+    #[serde(rename = "RevisionIDs")]
+    pub revision_ids: Vec<String>,
+    #[serde(rename = "Type")]
+    pub thumbnail_type: i32,
+}
+
+/// `POST volumes/{vid}/revisions/thumbnails` response (C#
+/// `RevisionThumbnailListResponse`).
+#[derive(Debug, Deserialize)]
+pub struct RevisionThumbnailListResponse {
+    #[serde(rename = "Thumbnails", default, deserialize_with = "null_as_default")]
+    pub blocks: Vec<RevisionThumbnailBlock>,
+    #[serde(rename = "Errors", default, deserialize_with = "null_as_default")]
+    pub errors: Vec<RevisionThumbnailError>,
+}
+
+/// Where to fetch one revision's thumbnail (C# `RevisionThumbnailBlock`).
+#[derive(Debug, Deserialize)]
+pub struct RevisionThumbnailBlock {
+    #[serde(rename = "RevisionID")]
+    pub revision_id: String,
+    #[serde(rename = "BareURL")]
+    pub bare_url: String,
+    #[serde(rename = "Token")]
+    pub token: String,
+}
+
+/// Why one revision's thumbnail could not be resolved (C#
+/// `RevisionThumbnailError`).
+#[derive(Debug, Deserialize)]
+pub struct RevisionThumbnailError {
+    #[serde(rename = "RevisionID")]
+    pub revision_id: String,
+    #[serde(rename = "Error")]
+    pub error: String,
+    #[serde(rename = "Code", default, deserialize_with = "null_as_default")]
+    pub code: i32,
+}
+
 /// `GET v2/volumes/{vid}/folders/{lid}/children`
 #[derive(Debug, Deserialize)]
 pub struct FolderChildrenResponse {
@@ -1335,6 +1387,10 @@ pub struct MoveMultipleLinksItem {
         skip_serializing_if = "Option::is_none"
     )]
     pub passphrase_signature: Option<String>,
+    /// A new media type for a file (C# `MoveMultipleLinksItem.MediaType`).
+    /// Never sent for a folder, nor empty: the API rejects an empty one.
+    #[serde(rename = "MIMEType", skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
 }
 
 /// `POST v2/volumes/{vid}/links/{folderId}/checkAvailableHashes` request: ask
@@ -1953,6 +2009,44 @@ pub struct FolderSizeResponse {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn revision_thumbnails_are_asked_for_and_answered_by_revision() {
+        let request = super::RevisionThumbnailListRequest {
+            revision_ids: vec!["r1".into()],
+            thumbnail_type: 1,
+        };
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            serde_json::json!({ "RevisionIDs": ["r1"], "Type": 1 })
+        );
+        let response: super::RevisionThumbnailListResponse =
+            serde_json::from_value(serde_json::json!({
+                "Code": 1000,
+                "Thumbnails": [{ "RevisionID": "r1", "BareURL": "https://x", "Token": "t" }],
+                "Errors": [{ "RevisionID": "r2", "Error": "Thumbnail not found", "Code": 2501 }]
+            }))
+            .unwrap();
+        assert_eq!(response.blocks[0].revision_id, "r1");
+        assert_eq!(response.errors[0].revision_id, "r2");
+    }
+
+    #[test]
+    fn a_move_item_sends_a_media_type_only_when_given() {
+        let item = |media_type: Option<&str>| super::MoveMultipleLinksItem {
+            link_id: "l".into(),
+            name: String::new(),
+            passphrase: String::new(),
+            name_hash: String::new(),
+            original_hash: String::new(),
+            passphrase_signature: None,
+            media_type: media_type.map(str::to_string),
+        };
+        let json = serde_json::to_value(item(Some("text/markdown"))).unwrap();
+        assert_eq!(json["MIMEType"], "text/markdown");
+        let json = serde_json::to_value(item(None)).unwrap();
+        assert!(json.get("MIMEType").is_none());
+    }
+
     use super::*;
 
     #[test]

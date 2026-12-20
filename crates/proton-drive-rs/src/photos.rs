@@ -28,13 +28,23 @@ use crate::node::{
 };
 use crate::sharing::IncomingInvitation;
 
-/// One photos-timeline entry: a photo node and its capture time (epoch
-/// seconds). C# `PhotosTimelineItem(NodeUid Uid, DateTime CaptureTime)`.
+/// One photos-timeline entry: a photo node, its capture time (epoch
+/// seconds), its active revision and its tags. C# `PhotosTimelineItem`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhotosTimelineItem {
     pub uid: NodeUid,
     /// Capture time in seconds since the Unix epoch (server `CaptureTime`).
     pub capture_time: i64,
+    /// The id of the photo's active revision (server `RevisionID`), which
+    /// tells a changed photo apart without reading its node. `None` when the
+    /// server left it out.
+    #[serde(default)]
+    pub active_revision_id: Option<String>,
+    /// The photo's tags, or `None` when the server did not send them, which
+    /// means they are unknown, not absent. Tags this SDK does not know are
+    /// left out.
+    #[serde(default)]
+    pub tags: Option<Vec<PhotoTag>>,
 }
 
 /// Photo classification tags. C# `Proton.Drive.Sdk.Nodes.PhotoTag`.
@@ -82,12 +92,75 @@ pub struct PhotoTagsUpdate {
     pub tags_to_remove: Vec<PhotoTag>,
 }
 
-/// One entry of an album listing: a photo and its capture time (epoch seconds).
-/// C# `AlbumItem(NodeUid Uid, DateTime CaptureTime)`.
+/// One local photo to look up with
+/// [`ProtonPhotosClient::find_duplicate_matches`]. `query_id` is the caller's
+/// own handle, such as a path; it is handed back with the result and to the
+/// content hash callback. Mirrors C# `PhotoDuplicateQuery`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhotoDuplicateQuery {
+    pub query_id: String,
+    pub name: String,
+}
+
+/// Which existing photos count as duplicates. Mirrors C#
+/// `PhotoDuplicateMatchType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PhotoDuplicateMatchType {
+    /// Active photos with the same name and content, and unfinished uploads
+    /// with the same name (their content is not compared).
+    Timeline,
+    /// Trashed and deleted photos with the same name and content.
+    Removed,
+}
+
+/// An existing photo that a local photo duplicates. Mirrors C#
+/// `PhotoDuplicateMatch`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PhotoDuplicateMatch {
+    /// An active photo with the same name and content, or an unfinished
+    /// upload with the same name: one still in progress, or one that failed
+    /// and was left behind. `client_uid` names the client that started an
+    /// unfinished upload, when it set one; compare it with your own to know
+    /// whether you started it.
+    Timeline {
+        uid: NodeUid,
+        is_unfinished_upload: bool,
+        client_uid: Option<String>,
+    },
+    /// A trashed or deleted photo with the same name and content; `uid` is
+    /// `None` for a deleted one.
+    Removed { uid: Option<NodeUid> },
+}
+
+impl PhotoDuplicateMatch {
+    /// The kind of existing photo this is.
+    pub fn match_type(&self) -> PhotoDuplicateMatchType {
+        match self {
+            Self::Timeline { .. } => PhotoDuplicateMatchType::Timeline,
+            Self::Removed { .. } => PhotoDuplicateMatchType::Removed,
+        }
+    }
+}
+
+/// The answer for one [`PhotoDuplicateQuery`]: the photos it duplicates, none
+/// when it is new, or why it could not be told (its content hash failed).
+/// Mirrors C# `PhotoDuplicateResult`.
+#[derive(Debug)]
+pub struct PhotoDuplicateResult {
+    pub query_id: String,
+    pub matches: Result<Vec<PhotoDuplicateMatch>>,
+}
+
+/// One entry of an album listing: a photo, its capture time (epoch seconds)
+/// and its active revision. C# `AlbumItem`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlbumItem {
     pub uid: NodeUid,
     pub capture_time: i64,
+    /// The id of the photo's active revision (server `RevisionID`), or `None`
+    /// when the server left it out.
+    #[serde(default)]
+    pub active_revision_id: Option<String>,
 }
 
 /// Caller-supplied metadata for a photo upload. Mirrors C#
@@ -336,6 +409,32 @@ impl ProtonPhotosClient {
         self.drive.find_photo_duplicates_many(items).await
     }
 
+    /// Look up the duplicates of local photos, about 150 names per request,
+    /// one result per query in input order. `match_types` chooses which
+    /// existing photos count; an empty set is refused.
+    ///
+    /// `content_sha1` gets a query's `query_id` and returns the lowercase-hex
+    /// SHA-1 of that photo's content. It is called only for a photo whose
+    /// content has to be compared, that is when an active, trashed or deleted
+    /// photo of the same name exists and its kind is in `match_types`; an
+    /// unfinished upload matches on its name alone. A failed call becomes that
+    /// query's error and the others go on. Mirrors C#
+    /// `ProtonPhotosClient.FindDuplicatesAsync` (upstream `a3c4364a`).
+    pub async fn find_duplicate_matches<F, Fut>(
+        &self,
+        queries: &[PhotoDuplicateQuery],
+        match_types: &[PhotoDuplicateMatchType],
+        content_sha1: F,
+    ) -> Result<Vec<PhotoDuplicateResult>>
+    where
+        F: FnMut(&str) -> Fut,
+        Fut: std::future::Future<Output = Result<String>>,
+    {
+        self.drive
+            .find_photo_duplicate_matches(queries, match_types, content_sha1)
+            .await
+    }
+
     /// Which of `names` an active photo on the volume already carries — the
     /// name-hash-only prefilter in front of
     /// [`find_duplicates_many`](Self::find_duplicates_many).
@@ -559,10 +658,45 @@ mod tests {
     use proton_sdk::ids::VolumeId;
 
     #[test]
+    fn timeline_and_album_pages_carry_revisions_and_tags() {
+        let page: TimelinePhotoListResponse = serde_json::from_value(serde_json::json!({
+            "Photos": [
+                { "LinkID": "a", "CaptureTime": 1, "Hash": "h", "ContentHash": null,
+                  "RevisionID": "rev-a", "Tags": [0, 3, 99] },
+                { "LinkID": "b", "CaptureTime": 2, "Hash": "h", "ContentHash": null }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(page.photos[0].revision_id.as_deref(), Some("rev-a"));
+        assert_eq!(page.photos[0].tags.as_deref(), Some(&[0, 3, 99][..]));
+        assert_eq!(page.photos[1].revision_id, None);
+        assert_eq!(page.photos[1].tags, None, "no tags sent means unknown");
+
+        let album: crate::dtos::AlbumItemListResponse = serde_json::from_value(serde_json::json!({
+            "Photos": [{ "LinkID": "a", "CaptureTime": 1, "RevisionID": "rev-a" }]
+        }))
+        .unwrap();
+        assert_eq!(album.photos[0].revision_id.as_deref(), Some("rev-a"));
+    }
+
+    #[test]
+    fn older_saved_timeline_items_still_load() {
+        let item: PhotosTimelineItem = serde_json::from_value(serde_json::json!({
+            "uid": NodeUid::new(VolumeId::from("vol-1"), "link-9".into()),
+            "capture_time": 5
+        }))
+        .unwrap();
+        assert_eq!(item.active_revision_id, None);
+        assert_eq!(item.tags, None);
+    }
+
+    #[test]
     fn timeline_item_round_trips() {
         let item = PhotosTimelineItem {
             uid: NodeUid::new(VolumeId::from("vol-1"), "link-9".into()),
             capture_time: 1_700_000_000,
+            active_revision_id: Some("rev-1".into()),
+            tags: Some(vec![PhotoTag::Favorite]),
         };
         let json = serde_json::to_string(&item).unwrap();
         let back: PhotosTimelineItem = serde_json::from_str(&json).unwrap();

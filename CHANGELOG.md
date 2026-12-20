@@ -9,6 +9,41 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+### Added
+
+- **Duplicate lookup that knows trashed photos and unfinished uploads.**
+  `ProtonPhotosClient::find_duplicate_matches` takes queries with the caller's
+  own id, a set of `PhotoDuplicateMatchType`s (`Timeline`, `Removed`) and a
+  callback that hashes a photo's content. The callback runs only for a photo
+  whose name an existing photo carries. A match says whether it is an active
+  photo, an unfinished upload (with the client that started it) or a trashed
+  or deleted photo. `find_duplicates_many` stays as it was.
+- **`existing_node`** names the node that holds a taken name, from the
+  `AlreadyExists` error of creating a folder or a file.
+- **`NodeMoveItem::new_media_type`** gives a file a new media type with the
+  move, for a rename that changes its extension.
+- **Timeline and album entries name their active revision**
+  (`active_revision_id`), and timeline entries carry the photo's `tags` when
+  the server sends them. Saved entries without these fields still load.
+
+### Changed
+
+- **Batch thumbnails take two requests per 150 files.**
+  `enumerate_thumbnails` read each file's link details on its own, and
+  sometimes its revision too. It now reads the link details of up to 150 files
+  in one request and resolves their thumbnails by revision through
+  `volumes/{vid}/revisions/thumbnails`, then downloads 8 at a time. A uid
+  listed twice is reported once.
+- **A slow block upload slows down instead of failing.** When the storage cuts
+  a block upload with 408, 499 or 504, the HTTP client no longer sends it again
+  at once; the uploader retries it with one block at a time. A 499 used to
+  end the upload, because it is a 4xx.
+
+### Breaking
+
+- `NodeMoveItem`, `PhotosTimelineItem` and `AlbumItem` have new public fields,
+  so code that builds them with a struct literal must set them.
+
 ## [0.15.7] — 2026-12-20
 
 ### Changed
