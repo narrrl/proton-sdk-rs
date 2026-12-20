@@ -140,7 +140,7 @@ mod tests {
     /// Build the shape Proton's `SharePassphrase` has: an armored, symmetrically
     /// encrypted message whose passphrase is the bcrypt-derived key password.
     fn encrypt_armored_with_password(plaintext: &[u8], password: &[u8]) -> String {
-        let mut rng = rand_08::thread_rng();
+        let mut rng = rand::rng();
         let s2k = StringToKey::new_default(&mut rng);
         let mut builder = MessageBuilder::from_bytes(String::new(), plaintext.to_vec())
             .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
