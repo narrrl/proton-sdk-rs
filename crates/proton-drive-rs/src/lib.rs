@@ -50,7 +50,7 @@ mod transport;
 
 pub use cache::{CachedNodeInfo, DriveEntityCache};
 pub use client::{
-    DEFAULT_PUBLIC_LINK_BASE, ProtonDriveClient, RevisionUpload, SealedUpload,
+    DEFAULT_PUBLIC_LINK_BASE, ProtonDriveClient, RevisionUpload, SealedUpload, is_proton_document,
     parse_public_link_url,
 };
 pub use devices::{Device, DeviceType};

@@ -9,6 +9,14 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+### Changed
+
+- **A revision upload refuses a Proton Docs document.** Its content lives
+  outside the file's revisions, so a revision of file bytes over a document or
+  sheet destroyed it. Each revision upload already reads the file's link, so
+  the check costs no request. `is_proton_document` tells such a media type
+  apart.
+
 ## [0.15.6] — 2026-12-19
 
 ### Changed

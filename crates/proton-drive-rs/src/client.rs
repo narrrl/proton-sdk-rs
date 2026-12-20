@@ -2777,16 +2777,29 @@ impl ProtonDriveClient {
         self.small_revision_keys_from(file_uid, detail).await
     }
 
-    /// The link of `file_uid`, read once.
+    /// The link of `file_uid`, read once, for a revision upload.
+    ///
+    /// Refuses a Proton Docs document or sheet: its content lives outside the
+    /// revision, and a revision of file bytes over it would destroy it. Every
+    /// revision upload reads the link first, so the check costs no request.
     async fn file_link_detail(&self, file_uid: &NodeUid) -> Result<LinkDetailsDto> {
         let details = self
             .get_link_details(&file_uid.volume_id, std::slice::from_ref(&file_uid.link_id))
             .await?;
-        details
-            .links
-            .into_iter()
-            .next()
-            .ok_or_else(|| ProtonError::invalid_operation(format!("file {file_uid} not found")))
+        let detail =
+            details.links.into_iter().next().ok_or_else(|| {
+                ProtonError::invalid_operation(format!("file {file_uid} not found"))
+            })?;
+        if detail
+            .file
+            .as_ref()
+            .is_some_and(|file| is_proton_document(&file.media_type))
+        {
+            return Err(ProtonError::invalid_operation(
+                "this is a Proton Docs document; edit it in the browser",
+            ));
+        }
+        Ok(detail)
     }
 
     /// [`small_revision_keys`](Self::small_revision_keys) from the file's link
@@ -9062,6 +9075,12 @@ pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
+/// Whether `media_type` is one of Proton's own documents, such as a Proton
+/// Docs document or sheet, whose content is not a file revision.
+pub fn is_proton_document(media_type: &str) -> bool {
+    media_type.starts_with("application/vnd.proton.")
+}
+
 /// Whether `plaintext_size` bytes of content and thumbnails fit one small
 /// upload: upstream budgets 10% encryption overhead against the endpoint's
 /// 128 KiB limit, so the plaintext times 1.1 must stay under it.
@@ -10441,6 +10460,16 @@ mod tests {
         assert_eq!(membership.inviter_verification, None);
         assert_eq!(membership.role(), MemberRole::Viewer);
         assert_eq!(membership.role_exact(), None);
+    }
+
+    #[test]
+    fn proton_documents_are_told_apart_from_files() {
+        assert!(super::is_proton_document("application/vnd.proton.doc"));
+        assert!(super::is_proton_document("application/vnd.proton.sheet"));
+        assert!(!super::is_proton_document("application/pdf"));
+        assert!(!super::is_proton_document(
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        ));
     }
 
     #[test]
