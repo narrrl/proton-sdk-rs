@@ -51,7 +51,7 @@ impl ContentKey {
     ///
     /// Mirrors C# `PgpSessionKey.Generate()`.
     pub fn generate() -> Self {
-        let mut rng = rand_08::thread_rng();
+        let mut rng = rand::rng();
         let sym_alg = SymmetricKeyAlgorithm::AES256;
         let key = sym_alg.new_session_key(&mut rng);
         ContentKey {
@@ -65,7 +65,7 @@ impl ContentKey {
     /// content key packet as a v6 PKESK. Mirrors C#
     /// `PgpSessionKey.GenerateForAead()`.
     pub fn generate_aead() -> Self {
-        let mut rng = rand_08::thread_rng();
+        let mut rng = rand::rng();
         let key = SymmetricKeyAlgorithm::AES256.new_session_key(&mut rng);
         ContentKey {
             session_key: PlainSessionKey::V6 { key },
@@ -110,7 +110,7 @@ impl ContentKey {
         signer: &PrivateKey,
         plaintext: &[u8],
     ) -> Result<Vec<u8>, CryptoError> {
-        let mut rng = rand_08::thread_rng();
+        let mut rng = rand::rng();
 
         // Build a signed (but unencrypted) message: one-pass signature, literal
         // data, then the signature packet. `seipd_*` would generate its own
@@ -135,7 +135,7 @@ impl ContentKey {
     /// [`encrypt_thumbnail`](Self::encrypt_thumbnail).
     fn seal_seipd(&self, inner: &[u8]) -> Result<Vec<u8>, CryptoError> {
         let (sym_alg, key) = self.session_parts()?;
-        let mut rng = rand_08::thread_rng();
+        let mut rng = rand::rng();
 
         let seipd = if self.is_aead() {
             SymEncryptedProtectedData::encrypt_seipdv2(
@@ -260,7 +260,7 @@ impl ContentKey {
         signer: &PrivateKey,
         data: &[u8],
     ) -> Result<String, CryptoError> {
-        let mut rng = rand_08::thread_rng();
+        let mut rng = rand::rng();
 
         // Build a signed (but unencrypted) *text* message — one-pass signature,
         // text literal, then the signature packet — then seal it under this
@@ -302,7 +302,7 @@ impl ContentKey {
     /// JS `encryptSessionKeyWithPassword`.
     pub fn encrypt_with_password(&self, password: &[u8]) -> Result<Vec<u8>, CryptoError> {
         let (sym_alg, key) = self.session_parts()?;
-        let mut rng = rand_08::thread_rng();
+        let mut rng = rand::rng();
         let s2k = StringToKey::new_default(&mut rng);
         let skesk = SymKeyEncryptedSessionKey::encrypt_v4(
             &Password::from(password),
@@ -597,13 +597,14 @@ impl RecipientOp for ContentKeyPacketOp<'_> {
     type Out = PublicKeyEncryptedSessionKey;
 
     fn run(self, pubkey: &impl EncryptionKey) -> pgp::errors::Result<Self::Out> {
-        let mut rng = rand_08::thread_rng();
+        let mut rng = rand::rng();
         let session_key = RawSessionKey::from(self.key);
         PublicKeyEncryptedSessionKey::from_session_key_v3(
             &mut rng,
             &session_key,
             self.sym_alg,
             pubkey,
+            false,
         )
     }
 }
@@ -618,9 +619,9 @@ impl RecipientOp for ContentKeyPacketV6Op<'_> {
     type Out = PublicKeyEncryptedSessionKey;
 
     fn run(self, pubkey: &impl EncryptionKey) -> pgp::errors::Result<Self::Out> {
-        let mut rng = rand_08::thread_rng();
+        let mut rng = rand::rng();
         let session_key = RawSessionKey::from(self.key);
-        PublicKeyEncryptedSessionKey::from_session_key_v6(&mut rng, &session_key, pubkey)
+        PublicKeyEncryptedSessionKey::from_session_key_v6(&mut rng, &session_key, pubkey, false)
     }
 }
 
@@ -635,7 +636,7 @@ mod tests {
     /// Generate a passphrase-locked RSA key able to both sign and encrypt — a
     /// stand-in for a Proton node key (single primary, no subkey).
     fn generate_node_key(passphrase: &str) -> SignedSecretKey {
-        let mut rng = rand_08::thread_rng();
+        let mut rng = rand::rng();
         let params = SecretKeyParamsBuilder::default()
             .key_type(KeyType::Rsa(2048))
             .can_sign(true)
@@ -650,7 +651,7 @@ mod tests {
 
     #[test]
     fn content_key_packet_and_block_round_trip() {
-        let mut rng = rand_08::thread_rng();
+        let mut rng = rand::rng();
         let signed = generate_node_key("pw");
         let armored = signed
             .to_armored_string(None.into())
@@ -980,7 +981,7 @@ mod tests {
 
     #[test]
     fn rejects_non_pkesk_content_key_packet() {
-        let mut rng = rand_08::thread_rng();
+        let mut rng = rand::rng();
         let key = PrivateKey::from_armored(
             &generate_node_key("pw")
                 .to_armored_string(None.into())

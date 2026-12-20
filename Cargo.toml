@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/proton-sdk", "crates/proton-drive-rs"]
 
 [workspace.package]
-version = "0.16.0"
+version = "0.17.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/narrrl/proton-sdk-rs"
@@ -48,16 +48,12 @@ bcrypt = "0.19"
 # `pqc`: Proton accounts that turn on post-quantum encryption get v6 address
 # keys (ML-DSA-65+Ed25519 primary, ML-KEM-768+X25519 subkey). Without it rPGP
 # cannot read them, the keys are skipped, and anything sealed to them fails.
-pgp = { version = "0.21", features = ["pqc"] }
+pgp = { version = "0.23", features = ["pqc"] }
 # Match the chrono line rPGP pulls in; used to stamp detached-signature subpackets.
 chrono = "0.4"
 tracing = "0.1"
 num-bigint = "0.5"
 num-traits = "0.2"
 getrandom = "0.4"
-# General-purpose RNG (HTTP retry jitter, etc.).
+# RNG for crypto (rPGP 0.23 takes rand 0.10's CryptoRng) and HTTP retry jitter.
 rand = "0.10"
-# rPGP (pgp 0.20) still depends on rand 0.8 and passes its CryptoRng/Rng traits
-# across its public API, so the RNG we hand to keygen/encryption must be rand 0.8.
-# Kept under an alias alongside rand 0.10; crypto/ uses `rand_08`, the rest `rand`.
-rand_08 = { package = "rand", version = "0.8" }

@@ -9,6 +9,25 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+## [0.17.0] — 2026-12-20
+
+### Security
+
+- rPGP 0.23 (was 0.21). It brings ml-dsa 0.1, which fixes three advisories in the
+  ML-DSA signature code: GHSA-hcp2-x6j4-29j7 (a timing side channel in the
+  decomposition), GHSA-5x2r-hc65-25f9 (signatures with repeated hint indices were
+  accepted) and GHSA-h37v-hp6w-2pp8 (UseHint was off by two when r0 is zero). rPGP
+  0.22 and 0.23 also verify Ed25519 signatures strictly and harden armor parsing.
+
+### Changed
+
+- The crypto code takes its random numbers from rand 0.10, as rPGP 0.23 does; the
+  rand 0.8 dependency is gone.
+
+### Breaking
+
+- rPGP types in the public API are now those of pgp 0.23.
+
 ## [0.16.0] — 2026-12-20
 
 ### Added

@@ -332,7 +332,7 @@ mod tests {
             .subkey(subkey)
             .build()
             .unwrap();
-        let key = params.generate(rand_08::thread_rng()).unwrap();
+        let key = params.generate(&mut rand::rng()).unwrap();
         (key.to_armored_string(None.into()).unwrap(), passphrase)
     }
 

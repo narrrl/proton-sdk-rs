@@ -408,7 +408,7 @@ mod tests {
         let node = generate_node_key().unwrap();
         let key = PrivateKey::from_armored(&node.locked_armored, &node.passphrase).unwrap();
         let signed = CleartextSignedMessage::sign(
-            rand_08::thread_rng(),
+            &mut rand::rng(),
             TEST_MODULUS_B64,
             &key.key().primary_key,
             &key.password(),
