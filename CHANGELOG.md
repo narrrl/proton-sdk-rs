@@ -39,6 +39,14 @@ This file starts after 0.9.2; earlier changes are in the git history.
   at once; the uploader retries it with one block at a time. A 499 used to
   end the upload, because it is a 4xx.
 
+### Fixed
+
+- **A node reads back as it is after this client changes it.** After a
+  rename, a move, a trash, a restore or a delete, the client kept the node's
+  old cached entry, so `get_node` returned the old name, parent or trash state
+  until the event feed echoed the change. The entry is now dropped when the
+  change lands.
+
 ### Breaking
 
 - `NodeMoveItem`, `PhotosTimelineItem` and `AlbumItem` have new public fields,

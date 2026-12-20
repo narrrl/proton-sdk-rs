@@ -3418,6 +3418,7 @@ impl ProtonDriveClient {
         };
         let path = format!("v2/volumes/{}/links/{}/rename", uid.volume_id, uid.link_id);
         let _: proton_sdk::api::ApiResponse = self.http.put(&path, &request).await?;
+        self.forget_changed_node(uid).await;
         timer.success();
         Ok(())
     }
@@ -3495,8 +3496,19 @@ impl ProtonDriveClient {
             async move { client.http.put(&path, &request).await },
         )
         .await?;
+        self.forget_changed_node(uid).await;
         timer.success();
         Ok(())
+    }
+
+    /// Drop the cached entry of a node this client just renamed, moved,
+    /// trashed, restored or deleted, so the next read sees the change rather
+    /// than the node as it was.
+    /// The event feed would drop it too, but only once its echo arrives.
+    async fn forget_changed_node(&self, uid: &NodeUid) {
+        if let Err(error) = self.entities.remove_node(uid).await {
+            tracing::warn!(%error, %uid, "could not drop the cached node after a change");
+        }
     }
 
     /// Copy `uid` under `new_parent` on the server, without downloading it, and
@@ -3849,7 +3861,12 @@ impl ProtonDriveClient {
                         Err(e) => run.outcomes.push_back((prepared.uid, Err(e))),
                     }
                 }
-                Some(outcome) => run.outcomes.push_back((prepared.uid, outcome)),
+                Some(outcome) => {
+                    if outcome.is_ok() {
+                        self.forget_changed_node(&prepared.uid).await;
+                    }
+                    run.outcomes.push_back((prepared.uid, outcome));
+                }
                 None => {
                     let error = ProtonError::invalid_operation(format!(
                         "move returned no response for node {}",
@@ -4076,11 +4093,16 @@ impl ProtonDriveClient {
                         }
                     };
                     match response {
-                        Ok(response) => pending.extend(
-                            aggregate_outcomes(response)
-                                .into_iter()
-                                .map(|(link_id, o)| (NodeUid::new(volume_id.clone(), link_id), o)),
-                        ),
+                        Ok(response) => {
+                            for (link_id, outcome) in aggregate_outcomes(response) {
+                                let uid = NodeUid::new(volume_id.clone(), link_id);
+                                // The cached node still says where it was.
+                                if outcome.is_ok() {
+                                    self.forget_changed_node(&uid).await;
+                                }
+                                pending.push_back((uid, outcome));
+                            }
+                        }
                         // A request that never produced an envelope says nothing
                         // about its nodes: report it and stop.
                         Err(e) => return Some((Err(e), (VecDeque::new(), VecDeque::new()))),

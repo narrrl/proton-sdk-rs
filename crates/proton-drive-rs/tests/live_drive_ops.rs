@@ -13,7 +13,7 @@ use proton_drive_rs::proton_sdk::api::ResponseCode;
 use proton_drive_rs::proton_sdk::crypto::VerificationStatus;
 use proton_drive_rs::proton_sdk::error::ProtonError;
 use proton_drive_rs::{Node, NodeKind};
-use proton_sdk::ids::{LinkId, NodeUid};
+use proton_sdk::ids::NodeUid;
 
 /// Trash then permanently delete the given nodes; best-effort, logs on failure.
 async fn cleanup(client: &proton_drive_rs::ProtonDriveClient, uids: &[NodeUid]) {
@@ -284,10 +284,13 @@ async fn move_nodes_partial_failure() {
         .create_folder(&root.uid, &format!("partial-good-{suffix}"), None)
         .await
         .expect("create good");
-    let bogus = NodeUid::new(
-        dst.volume_id.clone(),
-        LinkId::new(format!("nonexistent-link-{suffix}")),
-    );
+    // A link that no longer exists. A made-up id would not do: the server
+    // refuses a batch whose ids are not well-formed as a whole.
+    let bogus = client
+        .create_folder(&root.uid, &format!("partial-gone-{suffix}"), None)
+        .await
+        .expect("create the folder to delete");
+    cleanup(client, std::slice::from_ref(&bogus)).await;
 
     let outcomes = client
         .move_nodes(&[good.clone(), bogus.clone()], &dst)
