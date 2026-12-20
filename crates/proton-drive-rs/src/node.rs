@@ -18,6 +18,10 @@ pub struct NodeMoveItem {
     pub uid: NodeUid,
     /// The name after the move; `None` keeps the current one.
     pub target_name: Option<String>,
+    /// The media type a file gets with the move, for a rename that changes
+    /// its extension. `None` or empty keeps the current one; ignored for a
+    /// folder. Mirrors C# `NodeMoveItem.NewMediaType`.
+    pub new_media_type: Option<String>,
 }
 
 /// What [`get_available_name`](crate::ProtonDriveClient::get_available_name)

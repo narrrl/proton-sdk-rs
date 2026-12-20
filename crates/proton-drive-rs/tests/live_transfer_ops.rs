@@ -302,11 +302,41 @@ async fn thumbnails_upload_and_fetch() {
         "preview thumbnail must round-trip"
     );
 
-    // Batch fetch over the small type.
+    // A file without thumbnails, for the batch to report.
+    let bare_name = format!("sdk-thumb-bare-{}", common::unique_suffix());
+    let bare = client
+        .upload_file_from(
+            &root.uid,
+            &bare_name,
+            "application/octet-stream",
+            Cursor::new(payload.clone()),
+            payload.len() as i64,
+            Vec::new(),
+            None,
+            false,
+        )
+        .await
+        .expect("upload a file without thumbnails");
+
+    // Batch fetch over the small type, through `revisions/thumbnails`; a uid
+    // listed twice is reported once.
     let batch = client
-        .enumerate_thumbnails(std::slice::from_ref(&uid), ThumbnailType::Thumbnail)
+        .enumerate_thumbnails(
+            &[uid.clone(), bare.clone(), uid.clone()],
+            ThumbnailType::Thumbnail,
+        )
         .await
         .expect("enumerate_thumbnails");
+    assert_eq!(batch.len(), 2, "one outcome per distinct file: {batch:?}");
+    let bare_entry = batch
+        .iter()
+        .find(|t| t.file_uid == bare)
+        .expect("batch must report the file without thumbnails");
+    assert!(
+        bare_entry.result.is_err(),
+        "a file without thumbnails must report an error"
+    );
+    eprintln!("[ok] no thumbnail: {:?}", bare_entry.result.as_ref().err());
     let entry = batch
         .iter()
         .find(|t| t.file_uid == uid)
@@ -317,7 +347,7 @@ async fn thumbnails_upload_and_fetch() {
         .unwrap_or_else(|e| panic!("batch thumbnail errored: {e}"));
     assert_eq!(bytes, &thumb_small, "batch thumbnail must match upload");
 
-    cleanup(client, &[uid]).await;
+    cleanup(client, &[uid, bare]).await;
 }
 
 // ---------------------------------------------------------------------------

@@ -50,8 +50,8 @@ mod transport;
 
 pub use cache::{CachedNodeInfo, DriveEntityCache};
 pub use client::{
-    DEFAULT_PUBLIC_LINK_BASE, ProtonDriveClient, RevisionUpload, SealedUpload, is_proton_document,
-    parse_public_link_url,
+    DEFAULT_PUBLIC_LINK_BASE, ProtonDriveClient, RevisionUpload, SealedUpload, existing_node,
+    is_proton_document, parse_public_link_url,
 };
 pub use devices::{Device, DeviceType};
 pub use event_manager::{
@@ -65,7 +65,8 @@ pub use node::{
     ThumbnailType, TrashedNode,
 };
 pub use photos::{
-    AlbumItem, PhotoTag, PhotoTagsUpdate, PhotoUploadMetadata, PhotosTimelineItem,
+    AlbumItem, PhotoDuplicateMatch, PhotoDuplicateMatchType, PhotoDuplicateQuery,
+    PhotoDuplicateResult, PhotoTag, PhotoTagsUpdate, PhotoUploadMetadata, PhotosTimelineItem,
     ProtonPhotosClient,
 };
 pub use proton_sdk::account::KeySalt;
