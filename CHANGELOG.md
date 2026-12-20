@@ -9,6 +9,8 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+## [0.16.0] — 2026-12-20
+
 ### Added
 
 - **Duplicate lookup that knows trashed photos and unfinished uploads.**
