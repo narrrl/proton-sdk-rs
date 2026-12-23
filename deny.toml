@@ -1,0 +1,32 @@
+# cargo-deny: https://embarkstudios.github.io/cargo-deny/
+[graph]
+all-features = true
+
+[advisories]
+# Unmaintained crates count only when this workspace depends on them directly.
+unmaintained = "workspace"
+ignore = [
+    # rPGP takes and returns chrono types, so the SDK cannot leave chrono first.
+    { id = "RUSTSEC-2026-0543", reason = "part of rPGP's API; no replacement until rPGP moves" },
+]
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "bzip2-1.0.6",
+    # The Mozilla root certificates in webpki-roots.
+    "CDLA-Permissive-2.0",
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

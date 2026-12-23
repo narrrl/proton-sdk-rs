@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -18,8 +21,9 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+      # The version rust-toolchain.toml pins, which is also the declared MSRV.
       - name: Setup Rust Toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.96.0
         with:
           components: clippy, rustfmt
 
@@ -30,10 +34,28 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy Lints
-        run: cargo clippy --all-targets --all-features -- -D warnings
-
-      - name: Build (Debug)
-        run: cargo build --all-targets
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       - name: Run Offline Tests
-        run: cargo test --all-targets
+        run: cargo test --workspace --all-features --locked
+
+      - name: Documentation
+        run: cargo doc --workspace --no-deps --all-features --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  deny:
+    name: Advisories, Licenses & Sources
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  # Compares the public API with the last release on crates.io: a breaking
+  # change needs a new minor version before it can merge.
+  semver:
+    name: Semver
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: obi1kenobi/cargo-semver-checks-action@v2
