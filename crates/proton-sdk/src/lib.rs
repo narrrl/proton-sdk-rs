@@ -23,5 +23,5 @@ pub mod login;
 pub mod session;
 pub mod telemetry;
 
-pub use error::{ProtonApiError, ProtonError, Result};
+pub use error::{ProtonApiError, ProtonError, Result, TransportError};
 pub use session::ProtonApiSession;

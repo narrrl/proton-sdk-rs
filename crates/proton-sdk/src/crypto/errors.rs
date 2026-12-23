@@ -1,7 +1,7 @@
 //! Crypto error type.
 
 /// Failure of a PGP operation.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum CryptoError {
     /// An armored or binary key/message failed to parse.
     #[error("failed to parse PGP data: {0}")]

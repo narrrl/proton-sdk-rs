@@ -40,15 +40,8 @@ where
     /// `load` must be self-contained (`'static`) because the caller that starts
     /// it may go away before it finishes, leaving another to drive it.
     ///
-    /// **Errors are shared, and sharing costs type fidelity.** [`ProtonError`]
-    /// is not `Clone` (its `Transport` variant wraps a `reqwest::Error`), so a
-    /// failed load hands every waiter — the one that started it included — a
-    /// rebuilt error: an API failure keeps its full [`ProtonApiError`], and
-    /// everything else degrades to
-    /// [`ProtonError::InvalidOperation`](proton_sdk::error::ProtonError::InvalidOperation)
-    /// carrying the original message. Callers that match on `ResponseCode` are
-    /// therefore unaffected; callers that match on the *variant* of a transport
-    /// failure would be, and none do.
+    /// A failed load hands every waiter, the one that started it included, the
+    /// same failure as [`share_error`] copies it.
     pub(crate) async fn run<F>(&self, key: K, load: F) -> Result<V>
     where
         F: Future<Output = Result<V>> + Send + 'static,
@@ -75,10 +68,25 @@ where
         // gets this result, which is the point.
         self.inflight.lock().await.remove(&key);
 
-        outcome.map_err(|error| match error.as_ref() {
-            ProtonError::Api(e) => ProtonError::Api(e.clone()),
-            other => ProtonError::invalid_operation(other.to_string()),
-        })
+        outcome.map_err(|error| share_error(&error))
+    }
+}
+
+/// Copy a shared failure for one waiter, keeping its variant: callers decide by
+/// it whether to retry ([`ProtonError::is_retriable`]), ask for the password
+/// again or report being offline.
+///
+/// Only a serialization failure cannot be copied. It becomes
+/// [`ProtonError::InvalidOperation`] with the original message, which is just as
+/// permanent.
+fn share_error(error: &ProtonError) -> ProtonError {
+    match error {
+        ProtonError::Api(e) => ProtonError::Api(e.clone()),
+        ProtonError::Transport(e) => ProtonError::Transport(e.clone()),
+        ProtonError::Crypto(e) => ProtonError::Crypto(e.clone()),
+        ProtonError::KeysLocked => ProtonError::KeysLocked,
+        ProtonError::InvalidOperation(message) => ProtonError::InvalidOperation(message.clone()),
+        ProtonError::Serialization(e) => ProtonError::invalid_operation(e.to_string()),
     }
 }
 
@@ -154,5 +162,34 @@ mod tests {
             }
             other => panic!("expected an api error, got {other}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_shared_transport_failure_can_still_be_retried() {
+        let flight: SingleFlight<&'static str, usize> = SingleFlight::default();
+        let error = flight
+            .run("node", async {
+                let error = reqwest::Client::new()
+                    .get("not a url")
+                    .build()
+                    .expect_err("an address without a scheme");
+                Err(ProtonError::from(error))
+            })
+            .await
+            .expect_err("load fails");
+
+        assert!(matches!(error, ProtonError::Transport(_)), "{error:?}");
+        assert!(error.is_retriable());
+    }
+
+    #[tokio::test]
+    async fn a_shared_wrong_password_is_still_a_wrong_password() {
+        let flight: SingleFlight<&'static str, usize> = SingleFlight::default();
+        let error = flight
+            .run("node", async { Err(ProtonError::KeysLocked) })
+            .await
+            .expect_err("load fails");
+
+        assert!(matches!(error, ProtonError::KeysLocked), "{error:?}");
     }
 }
