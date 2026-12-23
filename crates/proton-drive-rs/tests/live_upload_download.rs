@@ -245,7 +245,23 @@ async fn sealed_uploads_return_the_active_revision() {
     let read = client.get_node(&first.node_uid).await.expect("read v2");
     assert_eq!(active(read), Some(second.revision_id));
 
-    cleanup(client, &[first.node_uid]).await;
+    let plain = client
+        .upload_file_sealed(
+            &root.uid,
+            &format!("rt-sealed-plain-{}.txt", common::unique_suffix()),
+            "text/plain",
+            std::io::Cursor::new(&v1),
+            v1.len() as i64,
+            Vec::new(),
+            None,
+            false,
+        )
+        .await
+        .expect("upload a new file");
+    let read = client.get_node(&plain.node_uid).await.expect("read it");
+    assert_eq!(active(read), Some(plain.revision_id));
+
+    cleanup(client, &[first.node_uid, plain.node_uid]).await;
 }
 
 /// Single-block partial reads: every `download_range` slice must equal the

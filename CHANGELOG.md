@@ -9,6 +9,13 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+### Added
+
+- **`upload_file_sealed`** uploads a new file as `upload_file_from` does, and also
+  returns the id of the revision it sealed. Until now only
+  `upload_file_replacing_draft_sealed` did, which also deletes other clients'
+  unfinished uploads of the same name.
+
 ## [0.18.0] — 2026-12-23
 
 ### Fixed
