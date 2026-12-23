@@ -35,9 +35,9 @@ pub enum RevisionUpload {
     /// The revision was sealed and is now the file's active revision.
     Sealed(SealedUpload),
     /// The file's active revision is no longer the expected one. Nothing was
-    /// sent.
+    /// changed.
     Moved,
-    /// The file is in the trash. Nothing was sent.
+    /// The file is in the trash. Nothing was changed.
     Trashed,
 }
 
@@ -445,19 +445,10 @@ impl ProtonDriveClient {
     ) -> Result<RevisionUpload> {
         let mut detail = None;
         if let Some(expected) = expected {
-            let read = self.file_link_detail(file_uid).await?;
-            if read.link.is_trashed() {
-                return Ok(RevisionUpload::Trashed);
+            match self.file_link_at(file_uid, expected).await? {
+                Ok(read) => detail = Some(read),
+                Err(refused) => return Ok(refused),
             }
-            let active = read
-                .file
-                .as_ref()
-                .and_then(|file| file.active_revision.as_ref())
-                .map(|revision| revision.id.as_str());
-            if active != Some(expected) {
-                return Ok(RevisionUpload::Moved);
-            }
-            detail = Some(read);
         }
         let Some(budget) = self.small_upload_budget(intended_size, &thumbnails) else {
             return self
@@ -505,10 +496,20 @@ impl ProtonDriveClient {
                 tracing::debug!(%error, "cannot read the file's keys for a small revision; falling back to blocks");
             }
         }
+        // Another client's revision, committed since the check above, is one of
+        // the conflicts that lead here. The block path would read the link again
+        // and take that revision for the one to replace.
+        let detail = match expected {
+            Some(expected) => match self.file_link_at(file_uid, expected).await? {
+                Ok(read) => Some(read),
+                Err(refused) => return Ok(refused),
+            },
+            None => None,
+        };
         let size = ahead.len() as i64;
         self.upload_revision_blocks(
             file_uid,
-            None,
+            detail,
             Cursor::new(ahead),
             size,
             thumbnails,
@@ -516,6 +517,29 @@ impl ProtonDriveClient {
         )
         .await
         .map(RevisionUpload::Sealed)
+    }
+
+    /// The link of `file_uid` when its active revision is `expected`, or why an
+    /// upload over that revision must not go ahead.
+    async fn file_link_at(
+        &self,
+        file_uid: &NodeUid,
+        expected: &str,
+    ) -> Result<std::result::Result<LinkDetailsDto, RevisionUpload>> {
+        let read = self.file_link_detail(file_uid).await?;
+        if read.link.is_trashed() {
+            return Ok(Err(RevisionUpload::Trashed));
+        }
+        let active = read
+            .file
+            .as_ref()
+            .and_then(|file| file.active_revision.as_ref())
+            .map(|revision| revision.id.as_str());
+        Ok(if active == Some(expected) {
+            Ok(read)
+        } else {
+            Err(RevisionUpload::Moved)
+        })
     }
 
     /// The block path for a new revision: open a revision draft, upload the
@@ -752,5 +776,139 @@ mod tests {
         assert!(attrs.capture_time > 0);
         assert_eq!(attrs.main_photo_link_id, None);
         assert!(attrs.tags.is_empty());
+    }
+
+    /// A session against a loopback server. Every read of a link answers with
+    /// the next of `links`, and with the last one from then on. Returns the
+    /// request lines seen too.
+    async fn client_with_links(
+        links: Vec<serde_json::Value>,
+    ) -> (
+        crate::ProtonDriveClient,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        use proton_sdk::config::{ProtonClientConfiguration, RetryPolicy};
+        use proton_sdk::ids::{SessionId, UserId};
+        use proton_sdk::session::{PasswordMode, ProtonApiSession, ResumeParameters};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            let mut read = 0;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                let (status, body) = if line.contains("/links") {
+                    let link = &links[read.min(links.len() - 1)];
+                    read += 1;
+                    let body = serde_json::json!({ "Code": 1000, "Links": [link] });
+                    ("200 OK", body)
+                } else {
+                    let body = serde_json::json!({ "Code": 2501, "Error": "not served" });
+                    ("422 Unprocessable Entity", body)
+                };
+                log.lock().unwrap().push(line);
+                let body = body.to_string();
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(answer.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+        let session = ProtonApiSession::resume(
+            ProtonClientConfiguration::new("test@1.0")
+                .with_base_url(&base)
+                .with_retry_policy(RetryPolicy::disabled()),
+            ResumeParameters {
+                session_id: SessionId::new("session"),
+                username: "user".into(),
+                user_id: UserId::new("user"),
+                access_token: "access".into(),
+                refresh_token: "refresh".into(),
+                scopes: Vec::new(),
+                is_waiting_for_second_factor_code: false,
+                password_mode: PasswordMode::Single,
+            },
+        )
+        .unwrap();
+        let client =
+            crate::ProtonDriveClient::new(&session, "password").with_small_file_upload(true);
+        (client, seen)
+    }
+
+    /// A file at `revision`, without the key packet a small revision needs, so
+    /// that the upload falls back to blocks.
+    fn file_link(revision: &str, trashed: bool) -> serde_json::Value {
+        serde_json::json!({
+            "Link": {
+                "LinkID": "file", "Type": 2, "ParentLinkID": "root",
+                "State": if trashed { 2 } else { 1 },
+                "CreateTime": 1, "ModifyTime": 2, "Name": "enc", "NodeKey": "k",
+                "NodePassphrase": "p"
+            },
+            "File": {
+                "MediaType": "text/plain", "TotalEncryptedSize": 1,
+                "ActiveRevision": { "RevisionID": revision, "CreateTime": 1, "EncryptedSize": 1 }
+            }
+        })
+    }
+
+    async fn upload_over_rev1(
+        links: Vec<serde_json::Value>,
+    ) -> (
+        proton_sdk::error::Result<super::RevisionUpload>,
+        Vec<String>,
+    ) {
+        let (client, seen) = client_with_links(links).await;
+        let uid = proton_sdk::ids::NodeUid::new(VolumeId::new("volume"), LinkId::new("file"));
+        let result = client
+            .upload_new_revision_over(&uid, "rev1", &b"mine"[..], 4, Vec::new(), None)
+            .await;
+        let seen = seen.lock().unwrap().clone();
+        (result, seen)
+    }
+
+    /// The fallback reads the link again. Another client may have committed a
+    /// revision since the first read, which is one reason a small revision is
+    /// refused, and the block path must not replace it.
+    #[tokio::test]
+    async fn a_revision_falling_back_to_blocks_keeps_the_expected_revision() {
+        use super::RevisionUpload;
+        let (moved, seen) =
+            upload_over_rev1(vec![file_link("rev1", false), file_link("rev2", false)]).await;
+        assert!(matches!(moved, Ok(RevisionUpload::Moved)), "{moved:?}");
+        assert_eq!(seen.len(), 2, "two reads and no upload: {seen:?}");
+
+        let (trashed, seen) =
+            upload_over_rev1(vec![file_link("rev1", false), file_link("rev1", true)]).await;
+        assert!(
+            matches!(trashed, Ok(RevisionUpload::Trashed)),
+            "{trashed:?}"
+        );
+        assert_eq!(seen.len(), 2, "two reads and no upload: {seen:?}");
+    }
+
+    /// Still at the expected revision, the block path goes on with the link the
+    /// check read, and fails here on the missing key packet.
+    #[tokio::test]
+    async fn a_revision_falling_back_to_blocks_goes_on_when_nothing_moved() {
+        let (result, seen) = upload_over_rev1(vec![file_link("rev1", false)]).await;
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("content key packet")),
+            "{result:?}"
+        );
+        assert_eq!(seen.len(), 2, "{seen:?}");
     }
 }

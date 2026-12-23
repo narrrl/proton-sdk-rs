@@ -9,6 +9,13 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`upload_new_revision_over` no longer replaces another client's revision when a
+  small upload falls back to blocks.** The fallback read the file's link again and
+  took whatever revision it found for the one to replace. It now checks the expected
+  revision again, and returns `Moved` or `Trashed`.
+
 ## [0.18.0] — 2026-12-23
 
 ### Fixed
