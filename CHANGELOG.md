@@ -9,7 +9,7 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
-## [0.18.0]
+## [0.18.0] — 2026-12-23
 
 ### Fixed
 
