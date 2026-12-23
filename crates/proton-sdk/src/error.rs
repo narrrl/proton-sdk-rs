@@ -1,5 +1,7 @@
 //! Error types for the core SDK.
 
+use std::sync::Arc;
+
 use crate::api::{HumanVerification, ResponseCode};
 
 pub type Result<T> = std::result::Result<T, ProtonError>;
@@ -13,7 +15,7 @@ pub enum ProtonError {
 
     /// Transport-level failure (DNS, TLS, timeout, connection reset).
     #[error("HTTP transport error: {0}")]
-    Transport(#[from] reqwest::Error),
+    Transport(#[from] TransportError),
 
     /// Failed to (de)serialize a request or response body.
     #[error("serialization error: {0}")]
@@ -36,6 +38,12 @@ pub enum ProtonError {
     /// The SDK was used in a way that violates an invariant.
     #[error("invalid operation: {0}")]
     InvalidOperation(String),
+}
+
+impl From<reqwest::Error> for ProtonError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Transport(error.into())
+    }
 }
 
 impl ProtonError {
@@ -63,6 +71,40 @@ impl ProtonError {
             | Self::KeysLocked
             | Self::InvalidOperation(_) => false,
         }
+    }
+}
+
+/// The HTTP client's error behind a [`ProtonError::Transport`].
+///
+/// Cloning shares the underlying error, so callers that waited on one request
+/// together can each be handed its real failure. Dereferences to
+/// [`reqwest::Error`] for questions such as `is_timeout` and `is_connect`.
+#[derive(Debug, Clone)]
+pub struct TransportError(Arc<reqwest::Error>);
+
+impl From<reqwest::Error> for TransportError {
+    fn from(error: reqwest::Error) -> Self {
+        Self(Arc::new(error))
+    }
+}
+
+impl std::ops::Deref for TransportError {
+    type Target = reqwest::Error;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for TransportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for TransportError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
     }
 }
 

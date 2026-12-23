@@ -6,8 +6,8 @@ Only the latest release of `proton-sdk-rs` receives security updates. If you dis
 
 | Version | Supported |
 | ------- | --------- |
-| >= 0.1.x | :white_check_mark: |
-| < 0.1.0 | :x: |
+| Latest release | :white_check_mark: |
+| Older releases | :x: |
 
 ## Reporting a Vulnerability
 

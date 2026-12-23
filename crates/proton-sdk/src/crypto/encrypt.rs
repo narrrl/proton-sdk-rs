@@ -495,7 +495,7 @@ pub const SHARING_INVITER_CONTEXT: &str = "drive.share-member.inviter";
 pub const SHARING_MEMBER_CONTEXT: &str = "drive.share-member.member";
 /// GopenPGP signing context for the inviter's signature over an external
 /// (non-Proton) invitation (`drive.share-member.external-invitation`).
-pub const SHARING_EXTERNAL_INVITATION_CONTEXT: &str = "drive.share-member.external-invitation";
+const SHARING_EXTERNAL_INVITATION_CONTEXT: &str = "drive.share-member.external-invitation";
 
 /// The locked share key plus the crypto payload the `volumes/{vid}/shares`
 /// endpoint needs to create a standard (shared) share on a node.

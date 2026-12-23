@@ -14,14 +14,16 @@ This repository contains a set of crates that replicate the functionality of the
 
 > [!NOTE]
 > This is an unofficial, third-party project and is not affiliated with or endorsed by Proton.
-> Applications building on top of this SDK must adhere to the operational guidelines of the upstream SDK (such as setting an honest `x-pm-appversion` header, using event-based sync, and avoiding Proton branding). Detailed requirements are documented in the upstream `sdk/README.md` (which can be found in the [sdk/](file:///home/narl/dev/private/proton-sdk-rs/sdk) submodule checkout).
+> Applications building on top of this SDK must adhere to the operational guidelines of the upstream SDK (such as setting an honest `x-pm-appversion` header, using event-based sync, and avoiding Proton branding). Detailed requirements are documented in the [upstream README](https://github.com/ProtonDriveApps/sdk/blob/main/README.md).
 
 ---
 
 ## Proven in Action
 
-This SDK is the core engine powering real-world projects:
+This SDK is the core engine of several applications:
 * **[proton-drive-linux](https://github.com/narrrl/proton-drive-linux)**: A well-working native client and daemon for mounting (via FUSE) and syncing Proton Drive on Linux systems, utilizing both crates provided by this repository.
+* **[Proton Gallery](https://github.com/narrrl/proton-gallery)**: A photo gallery for Android and the desktop.
+* **[Proton Stream](https://github.com/narrrl/proton-stream)**: A video client for Drive public links and folders.
 
 ---
 
@@ -31,10 +33,10 @@ The workspace is divided into two crates, mirroring the separation of concerns i
 
 | Crate | Version | Docs | Analogue | Description | Key Modules / Entrypoint |
 | --- | --- | --- | --- | --- | --- |
-| [**`crates/proton-sdk`**](file:///home/narl/dev/private/proton-sdk-rs/crates/proton-sdk) | [![crates.io](https://img.shields.io/crates/v/proton-sdk.svg)](https://crates.io/crates/proton-sdk) | [![docs.rs](https://img.shields.io/docsrs/proton-sdk)](https://docs.rs/proton-sdk) | `Proton.Sdk` | Foundational account, session, HTTP client, and OpenPGP cryptography. | [`ProtonApiSession`](file:///home/narl/dev/private/proton-sdk-rs/crates/proton-sdk/src/session.rs) |
-| [**`crates/proton-drive-rs`**](file:///home/narl/dev/private/proton-sdk-rs/crates/proton-drive-rs) | [![crates.io](https://img.shields.io/crates/v/proton-drive-rs.svg)](https://crates.io/crates/proton-drive-rs) | [![docs.rs](https://img.shields.io/docsrs/proton-drive-rs)](https://docs.rs/proton-drive-rs) | `Proton.Drive.Sdk` | High-level Drive & Photos client operations, folders/links management, uploads/downloads, events, caching. | [`ProtonDriveClient`](file:///home/narl/dev/private/proton-sdk-rs/crates/proton-drive-rs/src/client.rs), [`ProtonPhotosClient`](file:///home/narl/dev/private/proton-sdk-rs/crates/proton-drive-rs/src/photos.rs) |
+| [**`crates/proton-sdk`**](https://github.com/narrrl/proton-sdk-rs/blob/main/crates/proton-sdk) | [![crates.io](https://img.shields.io/crates/v/proton-sdk.svg)](https://crates.io/crates/proton-sdk) | [![docs.rs](https://img.shields.io/docsrs/proton-sdk)](https://docs.rs/proton-sdk) | `Proton.Sdk` | Foundational account, session, HTTP client, and OpenPGP cryptography. | [`ProtonApiSession`](https://github.com/narrrl/proton-sdk-rs/blob/main/crates/proton-sdk/src/session.rs) |
+| [**`crates/proton-drive-rs`**](https://github.com/narrrl/proton-sdk-rs/blob/main/crates/proton-drive-rs) | [![crates.io](https://img.shields.io/crates/v/proton-drive-rs.svg)](https://crates.io/crates/proton-drive-rs) | [![docs.rs](https://img.shields.io/docsrs/proton-drive-rs)](https://docs.rs/proton-drive-rs) | `Proton.Drive.Sdk` | High-level Drive & Photos client operations, folders/links management, uploads/downloads, events, caching. | [`ProtonDriveClient`](https://github.com/narrrl/proton-sdk-rs/blob/main/crates/proton-drive-rs/src/client.rs), [`ProtonPhotosClient`](https://github.com/narrrl/proton-sdk-rs/blob/main/crates/proton-drive-rs/src/photos.rs) |
 
-OpenPGP features are powered by rPGP (version `0.20`), and HTTP requests are built on `reqwest`.
+OpenPGP features are powered by rPGP (version `0.23`), and HTTP requests are built on `reqwest`.
 
 ---
 
@@ -63,7 +65,7 @@ graph TD
     end
 
     subgraph Third Party Crates
-        RPG["pgp (rPGP v0.20)"]
+        RPG["pgp (rPGP v0.23)"]
         REQ["reqwest (HTTP)"]
     end
 
@@ -132,10 +134,10 @@ graph TD
     CT --> PT
 ```
 
-1. **Passphrase Derivation**: The user's mailbox password is derived into a key passphrase via `bcrypt` using salts fetched from the API. See [derive.rs](file:///home/narl/dev/private/proton-sdk-rs/crates/proton-sdk/src/crypto/derive.rs).
-2. **User & Address Keys**: The key passphrase unlocks the primary user keys. These keys are used to decrypt the tokens representing the user's address keys. Once unlocked, the address keys allow verification of signatures and unlocking of share keys. See [keys.rs](file:///home/narl/dev/private/proton-sdk-rs/crates/proton-sdk/src/crypto/keys.rs).
+1. **Passphrase Derivation**: The user's mailbox password is derived into a key passphrase via `bcrypt` using salts fetched from the API. See [derive.rs](https://github.com/narrrl/proton-sdk-rs/blob/main/crates/proton-sdk/src/crypto/derive.rs).
+2. **User & Address Keys**: The key passphrase unlocks the primary user keys. These keys are used to decrypt the tokens representing the user's address keys. Once unlocked, the address keys allow verification of signatures and unlocking of share keys. See [keys.rs](https://github.com/narrrl/proton-sdk-rs/blob/main/crates/proton-sdk/src/crypto/keys.rs).
 3. **Share & Node Keys**: Nodes (files and folders) belong to shares. A share's passphrase is decrypted by the address key. The decrypted share passphrase is used to unlock the node's private key (usually X25519/Ed25519 or legacy RSA).
-4. **File Content Keys**: Files contain metadata and data blocks. The file's name and passphrase are encrypted. The symmetric **Content Key** (AES-256) is encapsulated in a PGP Public-Key Encrypted Session-Key (PKESK) packet addressed to the node key. See [content.rs](file:///home/narl/dev/private/proton-sdk-rs/crates/proton-sdk/src/crypto/content.rs).
+4. **File Content Keys**: Files contain metadata and data blocks. The file's name and passphrase are encrypted. The symmetric **Content Key** (AES-256) is encapsulated in a PGP Public-Key Encrypted Session-Key (PKESK) packet addressed to the node key. See [content.rs](https://github.com/narrrl/proton-sdk-rs/blob/main/crates/proton-sdk/src/crypto/content.rs).
 
 #### Resuming without the password
 
@@ -190,7 +192,7 @@ sequenceDiagram
 4. **Seal Revision**:
    - Once all blocks are uploaded, the client compiles the Content Manifest (concatenated SHA-256 block hashes + encrypted XAttr metadata block).
    - The manifest is signed using the address key (`ManifestSignature`).
-   - The revision is closed and finalized using a `PUT` request. See [client.rs](file:///home/narl/dev/private/proton-sdk-rs/crates/proton-drive-rs/src/client.rs) for the upload orchestration logic.
+   - The revision is closed and finalized using a `PUT` request. See [upload.rs](https://github.com/narrrl/proton-sdk-rs/blob/main/crates/proton-drive-rs/src/client/upload.rs) for the upload orchestration logic.
 
 ### 3. Download Pipeline
 
@@ -231,24 +233,24 @@ sequenceDiagram
 4. **Integrity & Signature Verification**:
    - The client computes the SHA-256 hash of each ciphertext block and compares it against the digests specified in the file's **Content Manifest**.
    - The manifest's signature (`ManifestSignature`) is verified. The public keys for verification are resolved dynamically from the author's address (via `core/v4/keys/all`).
-   - Signature verification is non-fatal: a verification failure yields a [`VerificationStatus`](file:///home/narl/dev/private/proton-sdk-rs/crates/proton-sdk/src/crypto/verify.rs) but does not block read access. See [verify.rs](file:///home/narl/dev/private/proton-sdk-rs/crates/proton-sdk/src/crypto/verify.rs).
+   - Signature verification is non-fatal: a verification failure yields a [`VerificationStatus`](https://github.com/narrrl/proton-sdk-rs/blob/main/crates/proton-sdk/src/crypto/verify.rs) but does not block read access. See [verify.rs](https://github.com/narrrl/proton-sdk-rs/blob/main/crates/proton-sdk/src/crypto/verify.rs).
 
 ### 4. Same-Volume Move Cryptography
 
 Moving a file or folder within the same volume is an offline cryptographic operation that avoids re-uploading file data.
-- **Passphrase Rewrapping**: The node's passphrase must be re-encrypted from the source parent's key to the destination parent's key. `proton-sdk-rs` performs this by decrypting the passphrase session key and re-encrypting it ([`rewrap_message_to`](file:///home/narl/dev/private/proton-sdk-rs/crates/proton-sdk/src/crypto/content.rs)), creating a new detached `NodePassphraseSignature`. See [content.rs](file:///home/narl/dev/private/proton-sdk-rs/crates/proton-sdk/src/crypto/content.rs).
+- **Passphrase Rewrapping**: The node's passphrase must be re-encrypted from the source parent's key to the destination parent's key. `proton-sdk-rs` performs this by decrypting the passphrase session key and re-encrypting it ([`rewrap_message_to`](https://github.com/narrrl/proton-sdk-rs/blob/main/crates/proton-sdk/src/crypto/content.rs)), creating a new detached `NodePassphraseSignature`. See [content.rs](https://github.com/narrrl/proton-sdk-rs/blob/main/crates/proton-sdk/src/crypto/content.rs).
 - **Metadata Update**: The file name is re-encrypted under the destination's name key, and the name's search hash is recalculated under the destination's hash key. These are submitted via the batch move endpoint.
 
 ---
 
 ## Current Feature & Parity Status
 
-`proton-sdk-rs` implements **Milestone 2 (Authenticated Read/Write)** and advanced desktop features. Parity with the official C# SDK (pinned at the upstream commit documented in [UPSTREAM_SYNC.md](file:///home/narl/dev/private/proton-sdk-rs/UPSTREAM_SYNC.md)) is actively maintained.
+`proton-sdk-rs` implements **Milestone 2 (Authenticated Read/Write)** and advanced desktop features. Parity with the official C# SDK (pinned at the upstream commit documented in [UPSTREAM_SYNC.md](https://github.com/narrrl/proton-sdk-rs/blob/main/UPSTREAM_SYNC.md)) is actively maintained.
 
 The C# SDK is the parity *reference*, not the ceiling. Several subsystems have no C# public API and were
 ported from the official TypeScript SDK instead, and a few surfaces exist in neither upstream — they were
 built here because a real files-on-demand client (`proton-drive-linux`) needs them. Divergences are logged
-per-sync in [UPSTREAM_SYNC.md](file:///home/narl/dev/private/proton-sdk-rs/UPSTREAM_SYNC.md).
+per-sync in [UPSTREAM_SYNC.md](https://github.com/narrrl/proton-sdk-rs/blob/main/UPSTREAM_SYNC.md).
 
 **Legend** — ✅ ported from the C# SDK · 🟦 no C# public API, ported from the TypeScript SDK · ⭐ exists in
 neither upstream SDK, original to `proton-sdk-rs` · ❌ not implemented.
@@ -313,7 +315,7 @@ neither upstream SDK, original to `proton-sdk-rs` · ❌ not implemented.
 | | Favorite Shared Photos | ❌ | Needs the photo re-encrypted for our timeline root; not ported (upstream `03b1cb7f`). |
 | | Save to Timeline | ✅ | `save_photos_to_timeline` moves photos already on our photos volume into the timeline root and copies cross-volume ones (from albums shared with us). |
 | | Album Writes | ✅ | `create_album`, `rename_album`, `set_album_cover`, `add_photos_to_album` (photos from another volume are copied in), `remove_photos_from_album`, `delete_album`, and `delete_album_saving_photos`, which first saves photos that are only in the album to the timeline. |
-| | Photos Volume Create| ❌ | Volume creation is not yet ported. |
+| | Photos Volume Create | ✅ | `get_or_create_photos_root` creates the photos volume on first use. |
 | **Caching** | Pluggable Cache | ✅ | Pluggable entity cache (`with_entity_cache`, or `with_entity_repository` to chain one onto a `with_key_salts` client); keys/secrets remain strictly in memory. Retained deliberately — upstream C# removed its entity cache. |
 | **Validation** | Node Names | ✅ | Empty or >255-char names are rejected client-side before create/rename (counted in `char`s; C# counts UTF-16 units). |
 
@@ -323,7 +325,7 @@ neither upstream SDK, original to `proton-sdk-rs` · ❌ not implemented.
 
 The following code illustrates:
 1. Resuming a saved session (`ProtonApiSession::resume`).
-2. Initializing the [`ProtonDriveClient`](file:///home/narl/dev/private/proton-sdk-rs/crates/proton-drive-rs/src/client.rs).
+2. Initializing the [`ProtonDriveClient`](https://github.com/narrrl/proton-sdk-rs/blob/main/crates/proton-drive-rs/src/client.rs).
 3. Querying the `My Files` root and listing immediate folder children.
 4. Uploading a small file stream.
 
@@ -385,7 +387,7 @@ async fn main() -> proton_sdk::error::Result<()> {
 
 ### Live Smoke Test & SRP Login
 
-If you need to perform an SRP password login and TOTP authentication, check out the live smoke test example at [live_login.rs](file:///home/narl/dev/private/proton-sdk-rs/crates/proton-drive-rs/examples/live_login.rs):
+If you need to perform an SRP password login and TOTP authentication, check out the live smoke test example at [live_login.rs](https://github.com/narrrl/proton-sdk-rs/blob/main/crates/proton-drive-rs/examples/live_login.rs):
 
 ```bash
 PROTON_TOTP_SECRET=your_base32_secret cargo run -p proton-drive-rs --example live_login
@@ -431,10 +433,10 @@ PROTON_TOTP_SECRET=your_base32_totp_secret cargo test -p proton-drive-rs --test 
 
 ## Upstream Synchronization
 
-We maintain active parity with the official C# SDK codebase. Commit triage and history synchronization records are documented in [UPSTREAM_SYNC.md](file:///home/narl/dev/private/proton-sdk-rs/UPSTREAM_SYNC.md).
+We maintain active parity with the official C# SDK codebase. Commit triage and history synchronization records are documented in [UPSTREAM_SYNC.md](https://github.com/narrrl/proton-sdk-rs/blob/main/UPSTREAM_SYNC.md).
 
 ---
 
 ## License
 
-This project is licensed under the MIT License, matching the license of the upstream SDK. See [LICENSE](file:///home/narl/dev/private/proton-sdk-rs/LICENSE) for details. Use of Proton's hosted services remains subject to Proton's terms of service.
+This project is licensed under the MIT License, matching the license of the upstream SDK. See [LICENSE](https://github.com/narrrl/proton-sdk-rs/blob/main/LICENSE) for details. Use of Proton's hosted services remains subject to Proton's terms of service.

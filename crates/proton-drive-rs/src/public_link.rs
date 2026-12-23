@@ -656,7 +656,7 @@ impl ProtonDrivePublicLinkClient {
     /// logged and skipped, so the result may be shorter than `uids` — the same
     /// partial-listing behavior as the authenticated client.
     ///
-    /// Link ids are batched at [`MAX_BATCH_COUNT`] per request — the server's
+    /// Link ids are batched at `MAX_BATCH_COUNT` per request — the server's
     /// limit, which an unchunked call silently exceeded on any folder past 150
     /// children — and the batches are fetched several at a time.
     pub async fn enumerate_nodes(&self, uids: &[NodeUid]) -> Result<Vec<Node>> {
@@ -771,7 +771,7 @@ impl ProtonDrivePublicLinkClient {
     }
 
     /// One batch of link details. Callers must keep `link_ids` within
-    /// [`MAX_BATCH_COUNT`].
+    /// `MAX_BATCH_COUNT`.
     async fn fetch_link_details(
         &self,
         volume_id: &VolumeId,
@@ -1020,7 +1020,7 @@ impl ProtonDrivePublicLinkClient {
     /// Batch-download the thumbnails of `uids`.
     ///
     /// The shape a poster wall wants: block ids are resolved in batches of up to
-    /// [`MAX_THUMBNAIL_IDS_PER_REQUEST`], and a per-file failure — no thumbnail
+    /// `MAX_THUMBNAIL_IDS_PER_REQUEST`, and a per-file failure — no thumbnail
     /// of that type, a decrypt error, a node that is not a file — is reported in
     /// that file's [`FileThumbnail`] instead of failing the batch. Returned
     /// order does not track the input order.

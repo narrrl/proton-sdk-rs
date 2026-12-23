@@ -320,7 +320,7 @@ impl RevisionReader {
     /// The range is clamped to the revision's length, so a read at or past EOF
     /// yields fewer bytes (or none). Only the blocks overlapping the range are
     /// fetched, and they are fetched up to
-    /// [`MAX_CONCURRENT_BLOCK_DOWNLOADS`] at a time.
+    /// `MAX_CONCURRENT_BLOCK_DOWNLOADS` at a time.
     ///
     /// A partial read cannot recompute the content manifest, so — as with
     /// [`ProtonDriveClient::download_range`](crate::ProtonDriveClient::download_range)

@@ -802,7 +802,7 @@ pub async fn post_unauthenticated<B: Serialize, T: DeserializeOwned>(
 /// the resulting token in the header pair below — the challenge is not a
 /// separate handshake, it is a precondition attached to the original call, which
 /// is why this takes the credential rather than exposing a "verify" endpoint.
-pub async fn post_unauthenticated_verified<B: Serialize, T: DeserializeOwned>(
+pub(crate) async fn post_unauthenticated_verified<B: Serialize, T: DeserializeOwned>(
     config: &ProtonClientConfiguration,
     path: &str,
     body: &B,
@@ -811,7 +811,7 @@ pub async fn post_unauthenticated_verified<B: Serialize, T: DeserializeOwned>(
     post_unauthenticated_observed(config, path, body, verification, None).await
 }
 
-/// [`post_unauthenticated_verified`], reporting one `http_request` event to
+/// `post_unauthenticated_verified`, reporting one `http_request` event to
 /// `observed`.
 pub async fn post_unauthenticated_observed<B: Serialize, T: DeserializeOwned>(
     config: &ProtonClientConfiguration,

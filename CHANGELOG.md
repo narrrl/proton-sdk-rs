@@ -9,6 +9,35 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+## [0.18.0] — 2026-12-23
+
+### Fixed
+
+- A node or key load that several callers wait on now fails with the same kind of
+  error for each of them. Everything except an API error used to arrive as
+  `InvalidOperation`, so `ProtonError::is_retriable` said no to a dropped connection
+  and a wrong mailbox password was not recognised as `KeysLocked`.
+
+### Security
+
+- `Cargo.lock` moves to releases without known advisories: rustls 0.23.46, rustls-webpki
+  0.103.16, webpki-roots 1.0.10, serde_json 1.0.157, tokio 1.53.3 and url 2.5.9, or
+  later. An application takes these through its own lockfile.
+
+### Changed
+
+- `client.rs` is split into one module per area. The public API is not affected.
+- CI checks advisories, licenses, documentation links and semver.
+
+### Breaking
+
+- `ProtonError::Transport` holds a `TransportError` instead of a `reqwest::Error`. It
+  dereferences to `reqwest::Error`, so matching and calls like `is_timeout` keep
+  working. `CryptoError` and `TransportError` are `Clone`.
+- `http::post_unauthenticated_verified` and
+  `crypto::SHARING_EXTERNAL_INVITATION_CONTEXT` are no longer public. Nothing outside
+  the crate had a use for them.
+
 ## [0.17.0] — 2026-12-20
 
 ### Security
