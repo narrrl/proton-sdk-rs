@@ -39,7 +39,7 @@ impl ProtonDriveClient {
     /// followed by per-block SHA-256 digests) for an authenticity check.
     ///
     /// Manifest-signature verification is non-fatal metadata (see
-    /// [`verify_manifest`]): anonymous signatures verify against the node key,
+    /// `verify_manifest`): anonymous signatures verify against the node key,
     /// and named signatures resolve the author's public keys via
     /// `core/v4/keys/all` ([`AccountClient::public_keys`]). The resulting
     /// [`VerificationStatus`] is logged; a failure does not abort the download.
@@ -131,7 +131,7 @@ impl ProtonDriveClient {
     ///
     /// Block plaintext sizes come from the revision's extended attributes
     /// (`Common.BlockSizes`); absent that, blocks are assumed to be
-    /// [`DEFAULT_BLOCK_SIZE`] with a possibly-shorter final block inferred from
+    /// `DEFAULT_BLOCK_SIZE` with a possibly-shorter final block inferred from
     /// the recorded total size.
     ///
     /// The reader is pinned to the revision that is active now; it does not

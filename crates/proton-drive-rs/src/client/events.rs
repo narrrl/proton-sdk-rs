@@ -82,8 +82,8 @@ impl ProtonDriveClient {
 
     /// Drop any cached state that a remote event may have invalidated.
     ///
-    /// The in-memory [`DriveCache::folder_keys`] and the persistable
-    /// [`DriveEntityCache`] are populated on read and otherwise never expire, so
+    /// The in-memory `DriveCache::folder_keys` and the persistable
+    /// [`DriveEntityCache`](crate::DriveEntityCache) are populated on read and otherwise never expire, so
     /// a node moved, renamed or re-keyed by another client would be served from a
     /// stale entry forever (the leak/staleness called out as SDK plan #9). An
     /// event consumer — e.g. [`EventManager`](crate::EventManager) — calls this

@@ -138,7 +138,7 @@ impl ProtonApiSession {
     /// (`auth/v4/info`), run the client handshake, then authenticate
     /// (`auth/v4`). The returned session is ready for read/write workflows once
     /// the data password is applied (see CLAUDE.md key chain); if the account
-    /// requires a second factor, [`is_waiting_for_second_factor`] is set and the
+    /// requires a second factor, [`is_waiting_for_second_factor`](Self::is_waiting_for_second_factor) is set and the
     /// caller must complete 2FA before authorized scopes are granted.
     ///
     /// Both API calls are unauthenticated (no session id / bearer), matching the
@@ -151,7 +151,7 @@ impl ProtonApiSession {
         Self::begin_verified(config, username, password, None).await
     }
 
-    /// [`begin`](Self::begin), replaying a solved human-verification challenge.
+    /// [`begin`](Self::begin)(Self::begin), replaying a solved human-verification challenge.
     ///
     /// When a login is gated, the API answers `auth/v4/info` (or `auth/v4`) with
     /// `9001` and a [`HumanVerification`](crate::api::HumanVerification)
@@ -238,8 +238,8 @@ impl ProtonApiSession {
     ///
     /// Mirrors C# `ProtonApiSession.ApplySecondFactorCodeAsync`: on success the
     /// server returns the now-elevated scopes; clear the waiting flag and adopt
-    /// them. Must be called on a session whose [`is_waiting_for_second_factor`]
-    /// is set (typically right after [`begin`], before the session is shared
+    /// them. Must be called on a session whose [`is_waiting_for_second_factor`](Self::is_waiting_for_second_factor)
+    /// is set (typically right after [`begin`](Self::begin), before the session is shared
     /// with a Drive client).
     pub async fn apply_second_factor_code(&mut self, code: &str) -> Result<()> {
         let response: ScopesResponse = self

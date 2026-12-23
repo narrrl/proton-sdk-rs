@@ -42,7 +42,7 @@ impl PrivateKey {
     /// The primary key and the subkey each have a derivation of their own. Proton
     /// keys decrypt with the subkey and sign with the primary, and most node keys
     /// are only ever read with, so the primary waits for the first signature (see
-    /// [`signing_key`](Self::signing_key)).
+    /// `signing_key`).
     ///
     /// This keeps the plaintext secret material resident for the key's lifetime,
     /// which is no weaker than the alternative: we hold `passphrase` alongside
@@ -93,7 +93,7 @@ impl PrivateKey {
 
     /// Decrypt an armored message addressed to this key and verify its inline
     /// signature (if any) against `ring`. The plaintext is always returned; the
-    /// [`VerificationStatus`] is non-fatal metadata (C# `NodeCrypto.DecryptMessage`).
+    /// [`VerificationStatus`](super::VerificationStatus) is non-fatal metadata (C# `NodeCrypto.DecryptMessage`).
     pub fn decrypt_armored_verify(
         &self,
         armored: &str,
@@ -145,7 +145,7 @@ impl PrivateKey {
     }
 
     /// The whole key. Its primary may still be locked: sign with
-    /// [`signing_key`](Self::signing_key).
+    /// `signing_key`.
     pub(crate) fn key(&self) -> &SignedSecretKey {
         &self.key
     }

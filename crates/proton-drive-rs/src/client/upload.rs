@@ -17,12 +17,12 @@ use crate::timestamp::ModificationTime;
 
 /// An open revision draft ready to receive content blocks: the target revision
 /// plus the keys and signing identity needed to encrypt, sign and seal it.
-/// Produced by [`ProtonDriveClient::create_file_draft`] (new file) or
-/// [`ProtonDriveClient::create_revision_draft`] (new revision on an existing
+/// Produced by `ProtonDriveClient::create_file_draft` (new file) or
+/// `ProtonDriveClient::create_revision_draft` (new revision on an existing
 /// file); consumed by `write_blocks` + `seal_revision`.
 /// A file revision an upload sealed: the file, and the id of the revision,
 /// which is the file's active revision once the upload returns. The same id
-/// as [`NodeKind::File`]'s `active_revision_id` when the file is read.
+/// as [`NodeKind::File`](crate::NodeKind::File)'s `active_revision_id` when the file is read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealedUpload {
     pub node_uid: NodeUid,
@@ -71,7 +71,7 @@ impl ProtonDriveClient {
         .map(|sealed| sealed.node_uid)
     }
 
-    /// Streaming variant of [`upload_file`]: read the plaintext from `reader`
+    /// Streaming variant of [`upload_file`](Self::upload_file): read the plaintext from `reader`
     /// block by block instead of buffering it all in memory. `intended_size` is
     /// the draft-creation size hint (C# `IntendedUploadSize`); the authoritative
     /// size recorded in the revision's extended attributes is the actual number
@@ -346,8 +346,8 @@ impl ProtonDriveClient {
         .map(|_| ())
     }
 
-    /// Streaming variant of [`upload_new_revision`]: read the plaintext from
-    /// `reader` block by block. See [`upload_file_from`] for the `intended_size`,
+    /// Streaming variant of [`upload_new_revision`](Self::upload_new_revision): read the plaintext from
+    /// `reader` block by block. See [`upload_file_from`](Self::upload_file_from) for the `intended_size`,
     /// `thumbnails` and reader semantics.
     pub async fn upload_new_revision_from<R: Read + Send>(
         &self,

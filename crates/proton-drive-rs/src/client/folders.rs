@@ -125,8 +125,8 @@ impl ProtonDriveClient {
     /// and sign the name/passphrase/hash-key to the parent (the hash key to the
     /// folder's own node key), then POST the folder. Live validation pending.
     ///
-    /// A taken name fails with [`ResponseCode::AlreadyExists`]; pass the error
-    /// to [`existing_node`] for the node that holds it.
+    /// A taken name fails with [`ResponseCode::AlreadyExists`](proton_sdk::api::ResponseCode::AlreadyExists); pass the error
+    /// to [`existing_node`](crate::existing_node) for the node that holds it.
     pub async fn create_folder(
         &self,
         parent_uid: &NodeUid,
@@ -203,7 +203,7 @@ impl ProtonDriveClient {
     /// Mirrors C# `NodeOperations.GetAvailableNameAsync`: hash `name` and a
     /// stream of alternates under the parent folder's hash key and ask the
     /// server which hashes are free (`checkAvailableHashes`), a batch of
-    /// [`NAME_AVAILABILITY_BATCH`] at a time, returning the first available
+    /// `NAME_AVAILABILITY_BATCH` at a time, returning the first available
     /// candidate. `target` picks the alternate spelling: a file keeps its
     /// extension last (`name (1).ext`), a folder appends to the whole name
     /// (`name (1)`), so `v1.2` does not become `v1 (1).2`. Call before

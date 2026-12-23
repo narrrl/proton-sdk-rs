@@ -224,7 +224,7 @@ impl ProtonDriveClient {
     ///
     /// Mirrors C# `NodeOperations.EnumerateNodesAsync(uids)`: the uids are
     /// grouped by volume and their link details fetched in batches of
-    /// [`MAX_BATCH_COUNT`], then each node is decrypted against its resolved
+    /// `MAX_BATCH_COUNT`, then each node is decrypted against its resolved
     /// parent key. A node that does not exist is simply omitted; one that fails
     /// to decrypt is logged and skipped (matching enumeration's partial-node
     /// behavior), so the result may be shorter than `uids`.

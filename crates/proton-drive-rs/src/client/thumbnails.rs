@@ -127,10 +127,10 @@ impl ProtonDriveClient {
     ///
     /// Mirrors C# `FileOperations.EnumerateThumbnailsAsync` since upstream
     /// `38d36aa2`: files are grouped by volume, and for each batch of up to
-    /// [`MAX_BATCH_COUNT`] one link-details request gives every file's content
+    /// `MAX_BATCH_COUNT` one link-details request gives every file's content
     /// key and active revision, then one `POST volumes/{vid}/revisions/thumbnails`
     /// resolves those revisions' thumbnails to download URLs. The thumbnails
-    /// are then fetched [`THUMBNAIL_DOWNLOAD_CONCURRENCY`] at a time. Per-file
+    /// are then fetched `THUMBNAIL_DOWNLOAD_CONCURRENCY` at a time. Per-file
     /// failures (node missing, not a file, no thumbnail of the requested type,
     /// download/decrypt error) are reported in the returned [`FileThumbnail`]
     /// rather than aborting the batch. Returned order is not guaranteed to
@@ -186,7 +186,7 @@ impl ProtonDriveClient {
     }
 
     /// One batch of [`enumerate_thumbnails_ctx`](Self::enumerate_thumbnails_ctx):
-    /// up to [`MAX_BATCH_COUNT`] files on one volume, every outcome pushed to
+    /// up to `MAX_BATCH_COUNT` files on one volume, every outcome pushed to
     /// `results`.
     async fn enumerate_thumbnail_batch(
         &self,

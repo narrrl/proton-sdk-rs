@@ -73,7 +73,7 @@ impl NodeAction {
 
 impl ProtonDriveClient {
     /// As [`enumerate_nodes_light`](Self::enumerate_nodes_light), for nodes in
-    /// the trash: each comes with the time it was trashed, which [`Node`] does
+    /// the trash: each comes with the time it was trashed, which [`Node`](crate::Node) does
     /// not carry. The time is `None` when the server gave none.
     pub async fn enumerate_trashed_nodes_light(
         &self,

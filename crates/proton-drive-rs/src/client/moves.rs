@@ -352,7 +352,7 @@ impl ProtonDriveClient {
     /// `NodeMoveOperation.MoveMultipleAsync` (upstream `5cbbb0ad`, streamed since
     /// `e33712b9`). Live validation pending.
     ///
-    /// - Batches hold at most [`MAX_BATCH_COUNT`] links and never mix
+    /// - Batches hold at most `MAX_BATCH_COUNT` links and never mix
     ///   anonymously signed nodes with signed ones: an anonymous node's
     ///   passphrase is signed afresh by the mover, and the request's
     ///   `SignatureEmail` then names the mover for every link in it.
@@ -681,7 +681,7 @@ impl ProtonDriveClient {
 }
 
 /// The next request's worth of moves, taken from the front of `queue`: at most
-/// [`MAX_BATCH_COUNT`], all signed the same way, the rest left in order (C#
+/// `MAX_BATCH_COUNT`, all signed the same way, the rest left in order (C#
 /// `MoveBatch.TryAddToCurrentBatch`). An anonymous node's request names the
 /// mover as `SignatureEmail`, which a signed node's must not.
 fn take_move_batch(queue: &mut VecDeque<PreparedMove>) -> Vec<PreparedMove> {

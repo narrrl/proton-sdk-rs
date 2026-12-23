@@ -419,7 +419,7 @@ impl ProtonDriveClient {
 
     /// Cap the content blocks this client holds in memory at once, across every
     /// transfer it is running — downloads *and* uploads. Defaults to
-    /// [`DEFAULT_MAX_INFLIGHT_BLOCKS`].
+    /// `DEFAULT_MAX_INFLIGHT_BLOCKS`.
     ///
     /// A permit is held from the moment a block's fetch starts until its
     /// plaintext is consumed (download), or from the moment its plaintext is
