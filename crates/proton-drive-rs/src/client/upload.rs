@@ -103,6 +103,35 @@ impl ProtonDriveClient {
         last_modification_time: Option<ModificationTime>,
         aead: bool,
     ) -> Result<NodeUid> {
+        self.upload_file_sealed(
+            parent_uid,
+            name,
+            media_type,
+            reader,
+            intended_size,
+            thumbnails,
+            last_modification_time,
+            aead,
+        )
+        .await
+        .map(|sealed| sealed.node_uid)
+    }
+
+    /// Like [`upload_file_from`](Self::upload_file_from), but also returns the id
+    /// of the revision it sealed. A node made a moment ago is often not listed
+    /// yet, so reading it back is no way to learn that id; this is.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upload_file_sealed<R: Read + Send>(
+        &self,
+        parent_uid: &NodeUid,
+        name: &str,
+        media_type: &str,
+        reader: R,
+        intended_size: i64,
+        thumbnails: Vec<Thumbnail>,
+        last_modification_time: Option<ModificationTime>,
+        aead: bool,
+    ) -> Result<SealedUpload> {
         self.upload_file_from_inner(
             parent_uid,
             name,
@@ -115,7 +144,6 @@ impl ProtonDriveClient {
             false,
         )
         .await
-        .map(|sealed| sealed.node_uid)
     }
 
     /// Like [`upload_file_from`](Self::upload_file_from) but recovers a name
