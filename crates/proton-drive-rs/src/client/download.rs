@@ -16,11 +16,20 @@ use proton_sdk::telemetry::TelemetryExt;
 
 use super::{ProtonDriveClient, with_head_start};
 use crate::crypto::{decrypt_extended_attributes_verified, decrypt_link_blocking};
-use crate::dtos::{RevisionDto, ThumbnailDto};
+use crate::dtos::{BlockDto, RevisionDto, ThumbnailDto};
 use crate::revision::{
     BlockTargets, MAX_CONCURRENT_BLOCK_DOWNLOADS, RevisionReader, digest_and_decrypt_block_blocking,
 };
-use crate::transport::{DEFAULT_BLOCK_SIZE, rank_block_sizes};
+use crate::transport::rank_block_sizes;
+
+/// A revision ready to be read: its keys unlocked and its blocks listed.
+struct ResolvedRevision {
+    revision_id: String,
+    node_key: PrivateKey,
+    content_key: ContentKey,
+    revision: RevisionDto,
+    blocks: Vec<BlockDto>,
+}
 
 impl ProtonDriveClient {
     /// Download and decrypt a file's active revision, returning its plaintext.
@@ -49,40 +58,30 @@ impl ProtonDriveClient {
         output: &mut W,
     ) -> Result<()> {
         let mut timer = self.telemetry.start("download_file");
-        let details = self
-            .get_link_details(&uid.volume_id, std::slice::from_ref(&uid.link_id))
-            .await?;
-        let detail = details
-            .links
-            .into_iter()
-            .next()
-            .ok_or_else(|| ProtonError::invalid_operation(format!("file {uid} not found")))?;
-        let link = detail.link;
-        let file = detail
-            .file
-            .or(detail.photo.map(|photo| photo.file))
-            .ok_or_else(|| ProtonError::invalid_operation(format!("node {uid} is not a file")))?;
+        let block_count = self.download_whole(uid, None, false, output).await?;
+        timer.attr("block_count", block_count);
+        timer.success();
+        Ok(())
+    }
 
-        let content_key_packet_b64 = file.content_key_packet.ok_or_else(|| {
-            ProtonError::invalid_operation("file is missing its content key packet")
-        })?;
-        let content_key_packet = BASE64.decode(content_key_packet_b64.trim()).map_err(|e| {
-            ProtonError::invalid_operation(format!("decode content key packet: {e}"))
-        })?;
-        let revision_id = file
-            .active_revision
-            .map(|r| r.id)
-            .ok_or_else(|| ProtonError::invalid_operation("file has no active revision"))?;
-
-        // Resolve the node key and the content (session) key.
-        let parent_key = self.resolve_parent_key(&uid.volume_id, &link).await?;
-        let node_key = decrypt_link_blocking(&parent_key, &link).await?.node_key;
-        let content_key = node_key.decrypt_content_key(&content_key_packet)?;
-
-        let (revision, blocks) = self
-            .fetch_revision_blocks(&uid.volume_id, &uid.link_id, &revision_id)
-            .await?;
-        timer.attr("block_count", blocks.len());
+    /// Download one revision of a file whole: `revision_id`, or the active one
+    /// when it is `None`. Every whole-file download goes through here, so all
+    /// of them fetch blocks concurrently and check the content manifest.
+    /// Returns the number of content blocks.
+    pub(super) async fn download_whole<W: std::io::Write>(
+        &self,
+        uid: &NodeUid,
+        revision_id: Option<&str>,
+        for_photos: bool,
+        output: &mut W,
+    ) -> Result<usize> {
+        let ResolvedRevision {
+            revision_id,
+            node_key,
+            content_key,
+            revision,
+            blocks,
+        } = self.resolve_revision(uid, revision_id, for_photos).await?;
 
         // Manifest: thumbnail digests (ordered by type) then block digests in order.
         let mut manifest = Vec::new();
@@ -101,7 +100,7 @@ impl ProtonDriveClient {
         let targets = Arc::new(BlockTargets::new(
             self.revision_transport(),
             uid.clone(),
-            revision_id.clone(),
+            revision_id,
             blocks,
             block_count,
         ));
@@ -109,8 +108,7 @@ impl ProtonDriveClient {
             .await?;
 
         verify_manifest(&self.account, &revision, &node_key, &manifest).await;
-        timer.success();
-        Ok(())
+        Ok(block_count)
     }
 
     /// Open a seekable reader on a file's active revision.
@@ -148,7 +146,38 @@ impl ProtonDriveClient {
         revision_id: Option<&str>,
     ) -> Result<RevisionReader> {
         let mut timer = self.telemetry.start("open_revision");
+        let ResolvedRevision {
+            revision_id,
+            node_key,
+            content_key,
+            revision,
+            blocks,
+        } = self.resolve_revision(uid, revision_id, false).await?;
+        timer.attr("block_count", blocks.len());
 
+        let block_sizes = self
+            .resolve_block_sizes(&node_key, &revision, blocks.len())
+            .await?;
+
+        timer.success();
+        Ok(RevisionReader::new(
+            self.revision_transport(),
+            uid.clone(),
+            revision_id,
+            content_key,
+            blocks,
+            block_sizes,
+        ))
+    }
+
+    /// Resolve what reading a revision needs: its keys and its block table.
+    /// `revision_id` names the revision, or `None` the file's active one.
+    async fn resolve_revision(
+        &self,
+        uid: &NodeUid,
+        revision_id: Option<&str>,
+        for_photos: bool,
+    ) -> Result<ResolvedRevision> {
         // The block table and the link details are a round trip each, and the
         // table needs only the revision id. That is known when the caller names
         // the revision, and usually when the node was listed before.
@@ -157,7 +186,11 @@ impl ProtonDriveClient {
             None => self.cached_active_revision(uid).await,
         };
         let (details, early) = with_head_start(
-            self.get_link_details(&uid.volume_id, std::slice::from_ref(&uid.link_id)),
+            self.get_link_details_ctx(
+                &uid.volume_id,
+                std::slice::from_ref(&uid.link_id),
+                for_photos,
+            ),
             expected,
             |id| async move {
                 self.fetch_revision_blocks(&uid.volume_id, &uid.link_id, &id)
@@ -191,7 +224,9 @@ impl ProtonDriveClient {
                 .ok_or_else(|| ProtonError::invalid_operation("file has no active revision"))?,
         };
 
-        let parent_key = self.resolve_parent_key(&uid.volume_id, &link).await?;
+        let parent_key = self
+            .resolve_parent_key_ctx(&uid.volume_id, &link, for_photos)
+            .await?;
         let node_key = decrypt_link_blocking(&parent_key, &link).await?.node_key;
         let content_key = node_key.decrypt_content_key(&content_key_packet)?;
 
@@ -204,21 +239,14 @@ impl ProtonDriveClient {
                     .await?
             }
         };
-        timer.attr("block_count", blocks.len());
 
-        let block_sizes = self
-            .resolve_block_sizes(&node_key, &revision, blocks.len())
-            .await?;
-
-        timer.success();
-        Ok(RevisionReader::new(
-            self.revision_transport(),
-            uid.clone(),
+        Ok(ResolvedRevision {
             revision_id,
+            node_key,
             content_key,
+            revision,
             blocks,
-            block_sizes,
-        ))
+        })
     }
 
     /// Download and decrypt only the plaintext byte range `[offset, offset + length)`
@@ -261,9 +289,8 @@ impl ProtonDriveClient {
 
     /// Download a specific revision's plaintext.
     ///
-    /// As with [`download_range`](Self::download_range), the content manifest is
-    /// not verified — see [`download_file_to`](Self::download_file_to) for the
-    /// verified whole-file path on the active revision.
+    /// Blocks are fetched concurrently and the content manifest is checked as in
+    /// [`download_file_to`](Self::download_file_to).
     pub async fn download_revision(
         &self,
         file_uid: &NodeUid,
@@ -283,22 +310,10 @@ impl ProtonDriveClient {
         writer: &mut W,
     ) -> Result<()> {
         let mut timer = self.telemetry.start("download_revision");
-        let reader = self.open_revision_at(file_uid, revision_id).await?;
-
-        // Read block-aligned so each block is fetched and decrypted exactly once.
-        let mut offset = 0_u64;
-        let size = reader.size();
-        while offset < size {
-            let chunk = reader.read_at(offset, DEFAULT_BLOCK_SIZE as u64).await?;
-            if chunk.is_empty() {
-                break;
-            }
-            offset += chunk.len() as u64;
-            writer
-                .write_all(&chunk)
-                .map_err(|e| ProtonError::invalid_operation(format!("write revision: {e}")))?;
-        }
-
+        let block_count = self
+            .download_whole(file_uid, Some(revision_id), false, writer)
+            .await?;
+        timer.attr("block_count", block_count);
         timer.success();
         Ok(())
     }

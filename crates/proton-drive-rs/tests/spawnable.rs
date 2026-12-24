@@ -38,6 +38,19 @@ fn download_file_to_is_spawnable(
     })
 }
 
+/// `download_revision_to` inside a spawned task, writing into an owned sink.
+fn download_revision_to_is_spawnable(
+    client: ProtonDriveClient,
+    uid: NodeUid,
+) -> JoinHandle<proton_sdk::error::Result<()>> {
+    tokio::spawn(async move {
+        let mut sink: Vec<u8> = Vec::new();
+        client
+            .download_revision_to(&uid, "revision", &mut sink)
+            .await
+    })
+}
+
 /// `download_range` inside a spawned task.
 fn download_range_is_spawnable(
     client: ProtonDriveClient,

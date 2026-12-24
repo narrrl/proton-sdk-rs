@@ -9,6 +9,19 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+### Changed
+
+- **Uploads keep their upload window full.** A block starts as soon as an earlier
+  one is stored, and the next upload targets are requested before they are needed.
+  Until now one slow block held up the whole next batch.
+- **`download_revision_to` fetches blocks concurrently**, as `download_file_to` does,
+  instead of one after the other. It now checks the content manifest too.
+- **Whole-file downloads start one round trip sooner** when the file's active
+  revision is already known: the block table is requested together with the link.
+- **Listings and thumbnail batches unlock keys side by side**, up to 8 at once: the
+  parent keys of nodes from different folders, and the content keys of the files in
+  a thumbnail batch.
+
 ## [0.18.1] — 2026-12-24
 
 ### Added

@@ -46,6 +46,10 @@ pub struct ContentKey {
     session_key: PlainSessionKey,
 }
 
+/// Room for the header of a literal data packet: tag, length, mode, an empty
+/// file name and the date.
+const LITERAL_HEADER_ROOM: usize = 16;
+
 impl ContentKey {
     /// Generate a fresh AES-256 content key for a new file (legacy SEIPDv1 path).
     ///
@@ -87,7 +91,8 @@ impl ContentKey {
     pub fn encrypt_block(&self, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
         let literal = LiteralData::from_bytes(bytes::Bytes::new(), plaintext.to_vec().into())
             .map_err(|e| CryptoError::Encrypt(format!("literal packet: {e}")))?;
-        let mut inner = Vec::new();
+        // Sized up front: growing to a 4 MiB block copies it several times over.
+        let mut inner = Vec::with_capacity(plaintext.len() + LITERAL_HEADER_ROOM);
         literal
             .to_writer_with_header(&mut inner)
             .map_err(|e| CryptoError::Encrypt(format!("serialize literal: {e}")))?;

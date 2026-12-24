@@ -1,5 +1,6 @@
 //! Encrypting and uploading the content blocks of a draft.
 
+use std::collections::VecDeque;
 use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,8 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
-use futures::stream;
-use futures::stream::{FuturesOrdered, StreamExt, TryStreamExt};
+use futures::stream::{FuturesOrdered, FuturesUnordered, StreamExt};
 use proton_sdk::api::ResponseCode;
 use proton_sdk::crypto::{ContentKey, PrivateKey};
 use proton_sdk::error::{ProtonError, Result};
@@ -47,16 +47,20 @@ const MAX_CONCURRENT_BLOCK_UPLOADS: usize = 5;
 /// core's rPGP throughput is comparable to a fast link, so one in-flight encrypt
 /// becomes the ceiling on exactly the machines that could otherwise saturate it.
 ///
-/// Kept below the client-wide permit pool alongside the buffer and upload
-/// windows (`4 + 4 + 5 < 16`) so the encryptor cannot starve its own uploader.
-const MAX_CONCURRENT_BLOCK_ENCRYPTS: usize = 4;
+/// Kept below the client-wide permit pool alongside the buffer, the blocks
+/// waiting for a free upload and the upload window (`3 + 3 + 3 + 5 < 16`), so a
+/// lone upload leaves room for a download.
+const MAX_CONCURRENT_BLOCK_ENCRYPTS: usize = 3;
 
 /// Encrypted blocks allowed to wait between the encryptor and the uploader.
 ///
 /// TypeScript buffers 15 (`MAX_BUFFERED_BLOCKS`); ours is much lower because a
 /// buffered block also holds one of the client-wide in-flight block permits,
 /// which are shared with downloads.
-const MAX_BUFFERED_UPLOAD_BLOCKS: usize = 4;
+///
+/// This is also how many blocks one token request covers. Their targets are
+/// asked for while the blocks before them are still being stored.
+const MAX_BUFFERED_UPLOAD_BLOCKS: usize = 3;
 
 /// Attempts per block upload before the whole upload fails (TS
 /// `MAX_BLOCK_UPLOAD_RETRIES`). Retries here are *above* the HTTP client's own
@@ -212,9 +216,8 @@ impl BlockPipeline {
     /// spawned task. Only the CPU-bound per-block crypto is offloaded, via
     /// `spawn_blocking`.
     ///
-    /// Unlike TS, which keeps a sliding window, a batch's tokens are requested
-    /// once the previous batch has finished storing. That costs one round-trip
-    /// per batch of overlap and keeps the ordering bookkeeping trivial.
+    /// As in TS the upload window slides: a block starts as soon as an earlier
+    /// one is stored, and the next tokens are requested before they are needed.
     ///
     /// Thumbnail digests lead the manifest in `ThumbnailType` order and content
     /// digests follow in block-index order — the layout the download path
@@ -253,7 +256,7 @@ impl BlockPipeline {
         let (tx, rx) = mpsc::channel(MAX_BUFFERED_UPLOAD_BLOCKS);
         let (written, content_digests) = tokio::try_join!(
             self.encrypt_content_blocks(draft, &mut reader, &verification_code, tx),
-            self.upload_prepared_blocks(draft, rx, encrypted_thumbnails),
+            self.upload_prepared_blocks(UploadContext::from_draft(draft), rx, encrypted_thumbnails),
         )?;
         let (block_sizes, total_size, sha1_hex) = written;
 
@@ -384,138 +387,79 @@ impl BlockPipeline {
         Ok((block_sizes, total_size, hex::encode(sha1.finalize())))
     }
 
-    /// Take encrypted blocks off `rx`, request upload targets for each batch and
-    /// store the ciphertext, [`MAX_CONCURRENT_BLOCK_UPLOADS`] blocks at a time.
+    /// Take encrypted blocks off `rx`, request upload targets for them and store
+    /// the ciphertext, [`MAX_CONCURRENT_BLOCK_UPLOADS`] blocks at a time.
+    ///
+    /// Three things overlap: blocks being stored, up to
+    /// [`MAX_BUFFERED_UPLOAD_BLOCKS`] blocks that have a target and wait for a
+    /// free slot, and the token request that refills those. One slow block
+    /// therefore holds one slot, not the whole upload.
     ///
     /// Returns `(block index, ciphertext digest)` per stored content block, in
-    /// completion order — the caller sorts. Thumbnails ride the first batch and
-    /// contribute no entries; their digests are already known to the caller.
+    /// completion order — the caller sorts. Thumbnails ride the first token
+    /// request, the only one the API issues their tokens with, and contribute no
+    /// entries; their digests are already known to the caller.
     async fn upload_prepared_blocks(
         &self,
-        draft: &RevisionDraft,
+        context: UploadContext,
         mut rx: mpsc::Receiver<PreparedBlock>,
         thumbnails: Vec<EncryptedThumbnail>,
     ) -> Result<Vec<(i32, [u8; 32])>> {
-        let context = UploadContext::from_draft(draft);
         // Both are local to this one file's upload: a timeout downshift must not
         // leak into other transfers (TS `limitUploadCapacity`).
         let limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_BLOCK_UPLOADS));
         let downshifted = Arc::new(AtomicBool::new(false));
 
         let mut pending_thumbnails = thumbnails;
+        let mut batch: Vec<PreparedBlock> = Vec::with_capacity(MAX_BUFFERED_UPLOAD_BLOCKS);
+        let mut encryptor_done = false;
+
+        // Never more than one token request at a time.
+        let mut preparing = FuturesUnordered::new();
+        let mut ready: VecDeque<UploadJob> = VecDeque::new();
+        let mut storing = FuturesUnordered::new();
         let mut digests = Vec::new();
-        let mut batch: Vec<PreparedBlock> = Vec::with_capacity(MAX_BUFFERED_UPLOAD_BLOCKS + 1);
 
         loop {
-            // Blocks the encryptor has finished so far, however many that is:
-            // one token request per batch instead of one per block.
-            if rx
-                .recv_many(&mut batch, MAX_BUFFERED_UPLOAD_BLOCKS + 1)
-                .await
-                == 0
+            while storing.len() < MAX_CONCURRENT_BLOCK_UPLOADS
+                && let Some(job) = ready.pop_front()
             {
-                break;
+                // Each job owns everything it needs; nothing borrows the draft,
+                // so this future stays `tokio::spawn`-able for callers (see
+                // `tests/spawnable.rs`).
+                let http = self.http.clone();
+                let context = context.clone();
+                let limiter = limiter.clone();
+                let downshifted = downshifted.clone();
+                storing.push(async move {
+                    upload_one_block(&http, &context, job, &limiter, &downshifted).await
+                });
             }
 
-            let stored = self
-                .upload_batch(
-                    &context,
-                    &limiter,
-                    &downshifted,
-                    std::mem::take(&mut batch),
-                    std::mem::take(&mut pending_thumbnails),
-                )
-                .await?;
-            digests.extend(stored);
-        }
-
-        // A file with thumbnails but no content at all still has to ship them,
-        // and they never got a batch to ride along with.
-        if !pending_thumbnails.is_empty() {
-            self.upload_batch(
-                &context,
-                &limiter,
-                &downshifted,
-                Vec::new(),
-                pending_thumbnails,
-            )
-            .await?;
+            let refill = !encryptor_done && preparing.is_empty() && ready.is_empty();
+            tokio::select! {
+                // Blocks the encryptor has finished so far, however many that
+                // is: one token request per batch instead of one per block.
+                received = rx.recv_many(&mut batch, MAX_BUFFERED_UPLOAD_BLOCKS), if refill => {
+                    encryptor_done = received == 0;
+                    // A file with thumbnails but no content still has to ship
+                    // them, and they had no block to ride along with.
+                    if received > 0 || !pending_thumbnails.is_empty() {
+                        preparing.push(prepare_uploads(
+                            self.http.clone(),
+                            context.clone(),
+                            std::mem::take(&mut batch),
+                            std::mem::take(&mut pending_thumbnails),
+                        ));
+                    }
+                }
+                Some(jobs) = preparing.next(), if !preparing.is_empty() => ready.extend(jobs?),
+                Some(stored) = storing.next(), if !storing.is_empty() => digests.extend(stored?),
+                else => break,
+            }
         }
 
         Ok(digests)
-    }
-
-    /// Request upload targets for one batch of encrypted blocks (plus any
-    /// thumbnails still waiting for their first request) and store them,
-    /// [`MAX_CONCURRENT_BLOCK_UPLOADS`] at a time.
-    async fn upload_batch(
-        &self,
-        context: &UploadContext,
-        limiter: &Arc<Semaphore>,
-        downshifted: &Arc<AtomicBool>,
-        batch: Vec<PreparedBlock>,
-        thumbnails: Vec<EncryptedThumbnail>,
-    ) -> Result<Vec<(i32, [u8; 32])>> {
-        let requests: Vec<BlockCreationRequest> =
-            batch.iter().map(|block| block.request.clone()).collect();
-        let thumbnail_requests: Vec<ThumbnailCreationRequest> = thumbnails
-            .iter()
-            .map(|thumbnail| thumbnail.request.clone())
-            .collect();
-        let prepared =
-            request_upload_targets(&self.http, context, requests, thumbnail_requests).await?;
-        let mut block_targets = prepared.upload_targets;
-        let mut thumbnail_targets = prepared.thumbnail_upload_targets;
-
-        let mut jobs = Vec::with_capacity(batch.len() + thumbnails.len());
-        for thumbnail in thumbnails {
-            let target = take_thumbnail_target(&mut thumbnail_targets, thumbnail.thumbnail_type)
-                .ok_or_else(|| {
-                    ProtonError::invalid_operation(format!(
-                        "thumbnail upload preparation returned no target for type {}",
-                        thumbnail.thumbnail_type
-                    ))
-                })?;
-            jobs.push(UploadJob {
-                index: None,
-                ciphertext: thumbnail.ciphertext,
-                digest: thumbnail.digest,
-                request: None,
-                target,
-                permit: None,
-            });
-        }
-        for block in batch {
-            let index = block.request.index;
-            let target = take_block_target(&mut block_targets, index).ok_or_else(|| {
-                ProtonError::invalid_operation(format!(
-                    "block upload preparation returned no target for block {index}"
-                ))
-            })?;
-            jobs.push(UploadJob {
-                index: Some(index),
-                ciphertext: block.ciphertext,
-                digest: block.digest,
-                request: Some(block.request),
-                target,
-                permit: Some(block.permit),
-            });
-        }
-
-        // Each job owns everything it needs; nothing borrows the draft, so this
-        // future stays `tokio::spawn`-able for callers (see `tests/spawnable.rs`).
-        let stored: Vec<Option<(i32, [u8; 32])>> = stream::iter(jobs.into_iter().map(|job| {
-            let http = self.http.clone();
-            let context = context.clone();
-            let limiter = limiter.clone();
-            let downshifted = downshifted.clone();
-            async move { upload_one_block(&http, &context, job, &limiter, &downshifted).await }
-        }))
-        .buffer_unordered(MAX_CONCURRENT_BLOCK_UPLOADS)
-        .try_collect()
-        .await?;
-
-        Ok(stored.into_iter().flatten().collect())
     }
 
     /// Fetch the block verification code, validating that the returned content
@@ -680,6 +624,62 @@ async fn request_upload_targets(
     http.post("blocks", &request).await
 }
 
+/// Request upload targets for one batch of encrypted blocks, plus any thumbnails
+/// still waiting for their first request, and pair each blob with its target.
+async fn prepare_uploads(
+    http: ApiHttpClient,
+    context: UploadContext,
+    batch: Vec<PreparedBlock>,
+    thumbnails: Vec<EncryptedThumbnail>,
+) -> Result<Vec<UploadJob>> {
+    let requests: Vec<BlockCreationRequest> =
+        batch.iter().map(|block| block.request.clone()).collect();
+    let thumbnail_requests: Vec<ThumbnailCreationRequest> = thumbnails
+        .iter()
+        .map(|thumbnail| thumbnail.request.clone())
+        .collect();
+    let prepared = request_upload_targets(&http, &context, requests, thumbnail_requests).await?;
+    let mut block_targets = prepared.upload_targets;
+    let mut thumbnail_targets = prepared.thumbnail_upload_targets;
+
+    let mut jobs = Vec::with_capacity(batch.len() + thumbnails.len());
+    for thumbnail in thumbnails {
+        let target = take_thumbnail_target(&mut thumbnail_targets, thumbnail.thumbnail_type)
+            .ok_or_else(|| {
+                ProtonError::invalid_operation(format!(
+                    "thumbnail upload preparation returned no target for type {}",
+                    thumbnail.thumbnail_type
+                ))
+            })?;
+        jobs.push(UploadJob {
+            index: None,
+            ciphertext: thumbnail.ciphertext,
+            digest: thumbnail.digest,
+            request: None,
+            target,
+            permit: None,
+        });
+    }
+    for block in batch {
+        let index = block.request.index;
+        let target = take_block_target(&mut block_targets, index).ok_or_else(|| {
+            ProtonError::invalid_operation(format!(
+                "block upload preparation returned no target for block {index}"
+            ))
+        })?;
+        jobs.push(UploadJob {
+            index: Some(index),
+            ciphertext: block.ciphertext,
+            digest: block.digest,
+            request: Some(block.request),
+            target,
+            permit: Some(block.permit),
+        });
+    }
+
+    Ok(jobs)
+}
+
 /// Take the target the server issued for content block `index`, falling back to
 /// request order when the response does not echo indices.
 fn take_block_target(
@@ -818,11 +818,23 @@ fn is_upload_timeout(error: &ProtonError) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use proton_sdk::ids::{LinkId, VolumeId};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+
     use super::{
-        assemble_manifest, is_expired_upload_token, is_upload_timeout, take_block_target,
-        take_thumbnail_target,
+        BlockPipeline, EncryptedThumbnail, MAX_BUFFERED_UPLOAD_BLOCKS,
+        MAX_CONCURRENT_BLOCK_UPLOADS, PreparedBlock, UploadContext, assemble_manifest,
+        is_expired_upload_token, is_upload_timeout, take_block_target, take_thumbnail_target,
     };
-    use crate::dtos::BlockUploadTarget;
+    use crate::dtos::{
+        BlockCreationRequest, BlockUploadTarget, BlockVerifier, ThumbnailCreationRequest,
+    };
     use proton_sdk::api::ResponseCode;
     use proton_sdk::error::{ProtonApiError, ProtonError};
 
@@ -961,5 +973,232 @@ mod tests {
         }
         // 499 alone would end the upload as a 4xx.
         assert!(!api_error(ResponseCode::Success, 499).is_retriable());
+    }
+
+    /// What the storage server of a test saw.
+    #[derive(Default)]
+    struct Seen {
+        /// The block indexes of each token request, in order.
+        token_requests: Vec<Vec<i64>>,
+        thumbnails: usize,
+        storing: usize,
+        most_storing: usize,
+        stored: usize,
+    }
+
+    /// An upload pipeline against a loopback server, which holds back the
+    /// storage of block 1 until `hold` token requests have come in.
+    async fn pipeline_against_server(hold: usize) -> (BlockPipeline, watch::Receiver<Seen>) {
+        use proton_sdk::config::{ProtonClientConfiguration, RetryPolicy};
+        use proton_sdk::ids::{SessionId, UserId};
+        use proton_sdk::session::{PasswordMode, ProtonApiSession, ResumeParameters};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap());
+        let (seen, watching) = watch::channel(Seen::default());
+        let seen = Arc::new(seen);
+        let storage = format!("{base}storage");
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                tokio::spawn(answer(socket, storage.clone(), seen.clone(), hold));
+            }
+        });
+        let session = ProtonApiSession::resume(
+            ProtonClientConfiguration::new("test@1.0")
+                .with_base_url(&base)
+                .with_retry_policy(RetryPolicy::disabled()),
+            ResumeParameters {
+                session_id: SessionId::new("session"),
+                username: "user".into(),
+                user_id: UserId::new("user"),
+                access_token: "access".into(),
+                refresh_token: "refresh".into(),
+                scopes: Vec::new(),
+                is_waiting_for_second_factor_code: false,
+                password_mode: PasswordMode::Single,
+            },
+        )
+        .unwrap();
+        let client = crate::ProtonDriveClient::new(&session, "password");
+        (client.block_pipeline(), watching)
+    }
+
+    async fn answer(
+        mut socket: TcpStream,
+        storage: String,
+        seen: Arc<watch::Sender<Seen>>,
+        hold: usize,
+    ) {
+        let mut request = Vec::new();
+        let (head, body) = loop {
+            let mut chunk = [0u8; 8192];
+            let n = socket.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            request.extend_from_slice(&chunk[..n]);
+            let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&request[..end]).to_lowercase();
+            let length: usize = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map_or(0, |length| length.trim().parse().unwrap());
+            if request.len() >= end + 4 + length {
+                break (head, request.split_off(end + 4));
+            }
+        };
+
+        let mut reply = serde_json::json!({ "Code": 1000 });
+        if head.starts_with("post /storage") {
+            seen.send_modify(|seen| {
+                seen.storing += 1;
+                seen.most_storing = seen.most_storing.max(seen.storing);
+            });
+            if head.lines().any(|line| line.ends_with(": block-1")) {
+                let mut requests = seen.subscribe();
+                let _ = requests
+                    .wait_for(|seen| seen.token_requests.len() >= hold)
+                    .await;
+            }
+            seen.send_modify(|seen| {
+                seen.storing -= 1;
+                seen.stored += 1;
+            });
+        } else {
+            let asked: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let list = |name: &str| asked[name].as_array().cloned().unwrap_or_default();
+            let blocks: Vec<i64> = list("BlockList")
+                .iter()
+                .map(|block| block["Index"].as_i64().unwrap())
+                .collect();
+            let thumbnails = list("ThumbnailList");
+            reply["UploadLinks"] = blocks
+                .iter()
+                .map(|index| {
+                    serde_json::json!({
+                        "BareURL": storage, "Token": format!("block-{index}"), "Index": index
+                    })
+                })
+                .collect();
+            reply["ThumbnailLinks"] = thumbnails
+                .iter()
+                .map(|thumbnail| {
+                    serde_json::json!({
+                        "BareURL": storage, "Token": "thumbnail", "ThumbnailType": thumbnail["Type"]
+                    })
+                })
+                .collect();
+            seen.send_modify(|seen| {
+                seen.token_requests.push(blocks);
+                seen.thumbnails += thumbnails.len();
+            });
+        }
+        let reply = reply.to_string();
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+            reply.len()
+        );
+        let _ = socket.write_all(reply.as_bytes()).await;
+    }
+
+    fn context() -> UploadContext {
+        UploadContext {
+            address_id: None,
+            volume_id: VolumeId::new("volume"),
+            link_id: LinkId::new("file"),
+            revision_id: "revision".into(),
+        }
+    }
+
+    fn prepared_block(index: i32, permit: OwnedSemaphorePermit) -> PreparedBlock {
+        PreparedBlock {
+            ciphertext: Bytes::from_static(b"ciphertext"),
+            digest: digest(index as u8),
+            request: BlockCreationRequest {
+                index,
+                size: 10,
+                encrypted_signature: String::new(),
+                hash: String::new(),
+                verifier: BlockVerifier {
+                    token: String::new(),
+                },
+            },
+            permit,
+        }
+    }
+
+    /// Upload `count` blocks that share `permits` permits, as the encryptor
+    /// hands them over, and return the stored indexes in order.
+    async fn upload_blocks(
+        pipeline: &BlockPipeline,
+        count: i32,
+        permits: usize,
+        thumbnails: Vec<EncryptedThumbnail>,
+    ) -> Vec<i32> {
+        let (tx, rx) = mpsc::channel(MAX_BUFFERED_UPLOAD_BLOCKS);
+        let slots = Arc::new(Semaphore::new(permits));
+        let encrypting = async move {
+            for index in 1..=count {
+                let permit = slots.clone().acquire_owned().await.unwrap();
+                tx.send(prepared_block(index, permit)).await.ok().unwrap();
+            }
+        };
+        let uploading = pipeline.upload_prepared_blocks(context(), rx, thumbnails);
+        let both = async { tokio::join!(encrypting, uploading).1 };
+        let stored = tokio::time::timeout(Duration::from_secs(10), both)
+            .await
+            .expect("the upload stopped")
+            .unwrap();
+        let mut indexes: Vec<i32> = stored.into_iter().map(|(index, _)| index).collect();
+        indexes.sort_unstable();
+        indexes
+    }
+
+    /// Block 1 stays unstored until every token request is in, so this only
+    /// ends if the blocks after it go on without it.
+    #[tokio::test]
+    async fn a_slow_block_does_not_hold_up_the_blocks_after_it() {
+        let (pipeline, seen) = pipeline_against_server(4).await;
+        let stored = upload_blocks(&pipeline, 12, 14, Vec::new()).await;
+        assert_eq!(stored, (1..=12).collect::<Vec<_>>());
+        let seen = seen.borrow();
+        assert_eq!(seen.stored, 12);
+        assert!(seen.most_storing <= MAX_CONCURRENT_BLOCK_UPLOADS);
+        let mut asked = seen.token_requests.concat();
+        asked.sort_unstable();
+        assert_eq!(asked, (1..=12).collect::<Vec<_>>(), "each asked for once");
+    }
+
+    #[tokio::test]
+    async fn an_upload_gets_through_with_a_single_block_permit() {
+        let (pipeline, seen) = pipeline_against_server(0).await;
+        assert_eq!(
+            upload_blocks(&pipeline, 4, 1, Vec::new()).await,
+            [1, 2, 3, 4]
+        );
+        assert_eq!(seen.borrow().most_storing, 1);
+    }
+
+    #[tokio::test]
+    async fn thumbnails_ship_once_with_and_without_content() {
+        for blocks in [0, 7] {
+            let thumbnail = EncryptedThumbnail {
+                thumbnail_type: 1,
+                ciphertext: Bytes::from_static(b"thumbnail"),
+                digest: digest(0xaa),
+                request: ThumbnailCreationRequest {
+                    size: 9,
+                    thumbnail_type: 1,
+                    hash: String::new(),
+                },
+            };
+            let (pipeline, seen) = pipeline_against_server(0).await;
+            let stored = upload_blocks(&pipeline, blocks, 14, vec![thumbnail]).await;
+            assert_eq!(stored.len(), blocks as usize);
+            assert_eq!(seen.borrow().thumbnails, 1);
+            assert_eq!(seen.borrow().stored, blocks as usize + 1);
+        }
     }
 }
