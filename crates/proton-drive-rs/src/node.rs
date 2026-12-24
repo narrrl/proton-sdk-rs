@@ -153,6 +153,58 @@ pub struct PhotoProperties {
     /// failed to decrypt, or the coordinates are not a valid position.
     #[serde(default)]
     pub location: Option<PhotoLocation>,
+    /// Size and length, from the same attributes. `None` when the uploader
+    /// wrote none, as every client did until 2026.
+    #[serde(default)]
+    pub media: Option<PhotoMedia>,
+}
+
+/// The size of a photo or video and the length of a video, as the uploading
+/// client claimed them (`XAttr` `Media` and `Camera.Orientation`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct PhotoMedia {
+    /// Pixels as stored in the file, before `orientation` is applied. For the
+    /// sides on screen use [`display_size`](Self::display_size).
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// Seconds.
+    pub duration: Option<f64>,
+    /// The EXIF orientation, 1 to 8.
+    pub orientation: Option<u8>,
+}
+
+impl PhotoMedia {
+    /// Media from claimed numbers. A side that is not a whole number of at
+    /// least one pixel, a negative length and an unknown orientation are
+    /// dropped; `None` when nothing is left that says anything about the media.
+    pub fn from_claimed(
+        width: Option<f64>,
+        height: Option<f64>,
+        duration: Option<f64>,
+        orientation: Option<f64>,
+    ) -> Option<Self> {
+        let whole = |value: Option<f64>, max: f64| {
+            value.filter(|v| (1.0..=max).contains(v) && v.fract() == 0.0)
+        };
+        let media = Self {
+            width: whole(width, f64::from(u32::MAX)).map(|v| v as u32),
+            height: whole(height, f64::from(u32::MAX)).map(|v| v as u32),
+            duration: duration.filter(|v| v.is_finite() && *v >= 0.0),
+            orientation: whole(orientation, 8.0).map(|v| v as u8),
+        };
+        (media.width.is_some() || media.height.is_some() || media.duration.is_some())
+            .then_some(media)
+    }
+
+    /// Width and height as shown: swapped for a picture its camera marked as
+    /// lying on its side (orientations 5 to 8).
+    pub fn display_size(&self) -> Option<(u32, u32)> {
+        let (width, height) = (self.width?, self.height?);
+        Some(match self.orientation {
+            Some(5..=8) => (height, width),
+            _ => (width, height),
+        })
+    }
 }
 
 /// A photo's position in WGS 84 decimal degrees, as the uploading client
@@ -499,6 +551,27 @@ mod tests {
         assert_eq!(PhotoLocation::from_claimed(Some(52.52), None), None);
         assert_eq!(PhotoLocation::from_claimed(Some(91.0), Some(0.0)), None);
         assert_eq!(PhotoLocation::from_claimed(Some(0.0), Some(f64::NAN)), None);
+    }
+
+    #[test]
+    fn photo_media_keeps_what_makes_sense() {
+        let media = PhotoMedia::from_claimed(Some(4032.0), Some(3024.0), None, Some(6.0)).unwrap();
+        assert_eq!((media.width, media.height), (Some(4032), Some(3024)));
+        // The camera was held upright: the picture is taller than wide.
+        assert_eq!(media.display_size(), Some((3024, 4032)));
+
+        let odd = PhotoMedia::from_claimed(Some(0.0), Some(10.5), Some(12.5), Some(9.0)).unwrap();
+        assert_eq!(odd.width, None);
+        assert_eq!(odd.height, None);
+        assert_eq!(odd.duration, Some(12.5));
+        assert_eq!(odd.orientation, None);
+        assert_eq!(odd.display_size(), None);
+
+        assert_eq!(PhotoMedia::from_claimed(None, None, None, Some(6.0)), None);
+        assert_eq!(
+            PhotoMedia::from_claimed(Some(f64::NAN), None, Some(-1.0), None),
+            None
+        );
     }
 
     #[test]

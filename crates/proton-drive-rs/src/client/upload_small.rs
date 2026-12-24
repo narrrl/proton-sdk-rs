@@ -363,7 +363,7 @@ fn small_upload_body(
                 sha1: hex::encode(Sha1::digest(contents)),
             }),
         },
-        location: None,
+        ..ExtendedAttributes::default()
     };
     let extended_attributes = node_key.encrypt_and_sign(
         signing_key,

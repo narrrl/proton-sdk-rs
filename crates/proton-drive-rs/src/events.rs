@@ -71,15 +71,26 @@ pub enum DriveEvent {
     /// The caller should stop enumerating this scope and usually drop its local
     /// data. C# `EventsScopeAccessLostEvent`.
     ///
-    /// Type-surface parity only: like C#, no current API path emits this (the
-    /// volume-events feed yields only node/cursor/continuity events).
+    /// `id` is the cursor the enumeration was attempted from, so it may equal
+    /// the id of an event that was already applied.
     ScopeAccessLost { id: DriveEventId },
     /// Items shared with the current user changed (new share, unshare, or a
     /// permission change); the caller should refresh its shared-with-me list and
     /// pending invitations. C# `SharedWithMeUpdatedEvent`.
     ///
-    /// Type-surface parity only: like C#, no current API path emits this.
+    /// Comes from the account's feed
+    /// ([`enumerate_account_events`](crate::ProtonDriveClient::enumerate_account_events)),
+    /// never from a volume's: `id` is a cursor of that feed.
     SharedWithMeUpdated { id: DriveEventId },
+    /// People invited by email have since made a Proton account. Pass each node
+    /// to [`convert_external_invitations`](crate::ProtonDriveClient::convert_external_invitations):
+    /// no server does it, and until a client of the share's admin has, they
+    /// cannot open what was shared with them. TS
+    /// `ConvertibleExternalInvitations`.
+    ExternalInvitationsConvertible {
+        id: DriveEventId,
+        node_uids: Vec<NodeUid>,
+    },
 }
 
 impl DriveEvent {
@@ -91,7 +102,8 @@ impl DriveEvent {
             | DriveEvent::CursorAdvanced { id }
             | DriveEvent::ContinuityLost { id }
             | DriveEvent::ScopeAccessLost { id }
-            | DriveEvent::SharedWithMeUpdated { id } => id,
+            | DriveEvent::SharedWithMeUpdated { id }
+            | DriveEvent::ExternalInvitationsConvertible { id, .. } => id,
         }
     }
 }

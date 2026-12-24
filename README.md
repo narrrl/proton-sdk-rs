@@ -24,6 +24,10 @@ This SDK is the core engine of several applications:
 * **[proton-drive-linux](https://github.com/narrrl/proton-drive-linux)**: A well-working native client and daemon for mounting (via FUSE) and syncing Proton Drive on Linux systems, utilizing both crates provided by this repository.
 * **[Proton Gallery](https://github.com/narrrl/proton-gallery)**: A photo gallery for Android and the desktop.
 * **[Proton Stream](https://github.com/narrrl/proton-stream)**: A video client for Drive public links and folders.
+* **[Proton Read](https://github.com/narrrl/proton-read)**: A reader for comics, manga and books in Drive.
+* **[Proton Sift](https://github.com/narrrl/proton-sift)**: Shows what fills a Drive, and helps to clean it up.
+
+What these apps share on top of the SDK is in [proton-rs](https://github.com/narrrl/proton-rs).
 
 ---
 
@@ -46,52 +50,42 @@ The following diagram illustrates how the crates interact with third-party libra
 
 ```mermaid
 graph TD
-    subgraph Client Application
-        PDL["proton-drive-linux (Daemon / Mount)"]
-    end
+    APP["Applications, directly or through proton-rs"]
 
-    subgraph proton-drive-rs ["proton-drive-rs (High-level client)"]
-        PDC["ProtonDriveClient"]
+    subgraph drive ["proton-drive-rs"]
         PPC["ProtonPhotosClient"]
-        EEC["Entity Cache & Sync / Events"]
-        DEV["Devices / Sync Roots"]
-        SHR["Sharing & Bookmarks"]
+        PDC["ProtonDriveClient: nodes, transfers, sharing, devices"]
+        PLC["ProtonDrivePublicLinkClient"]
+        EVM["EventManager"]
+        TRA["RevisionReader and block pipeline"]
+        ENT["Entity cache"]
     end
 
-    subgraph proton-sdk ["proton-sdk (Core foundational library)"]
-        PAS["ProtonApiSession (SRP Auth & TOTP)"]
-        PHC["ProtonHttpClient (Telemetry & Retry)"]
-        CRY["Crypto Module (OpenPGP Keys / Derivation)"]
+    subgraph sdk ["proton-sdk"]
+        PAS["ProtonApiSession: SRP sign-in, TOTP, resume"]
+        ACC["AccountClient: addresses, keys, account"]
+        PHC["ApiHttpClient: token refresh, retries, rate limits, telemetry"]
+        CRY["crypto: OpenPGP, key derivation"]
     end
 
-    subgraph Third Party Crates
-        RPG["pgp (rPGP v0.23)"]
-        REQ["reqwest (HTTP)"]
-    end
+    RPG["pgp (rPGP)"]
+    REQ["reqwest"]
+    API["Proton API"]
+    STR["Proton block storage"]
 
-    subgraph Remote Services
-        API["Proton API (HTTPS)"]
-        STR["Proton Block Storage (API/Blob)"]
-    end
-
-    PDL --> PDC
-    PDL --> PPC
-    
-    PDC --> PAS
-    PDC --> PHC
-    PDC --> EEC
-    PDC --> DEV
-    PDC --> SHR
-
-    PPC --> PAS
-    PPC --> PHC
-
-    PAS --> CRY
-    PHC --> REQ
+    APP --> PPC & PDC & PLC & EVM
+    PPC --> PDC
+    EVM --> PDC
+    PDC --> TRA & ENT & ACC
+    PLC --> TRA
+    APP --> PAS --> PHC
+    ACC --> PHC
+    ACC --> CRY
+    TRA --> PHC
+    TRA --> CRY
     CRY --> RPG
-
-    REQ --> API
-    REQ --> STR
+    PHC --> REQ
+    REQ --> API & STR
 ```
 
 ---
@@ -152,30 +146,28 @@ When uploading a file:
 ```mermaid
 sequenceDiagram
     autonumber
-    participant App as Client Application
+    participant App as Application
     participant SDK as proton-drive-rs
-    participant PGP as pgp (rPGP)
     participant API as Proton API
-    participant Store as Storage Host
+    participant Store as Block storage
 
-    App->>SDK: upload_file(parent_uid, name, reader)
-    SDK->>PGP: Generate X25519/Ed25519 Node Keypair
-    SDK->>PGP: Generate Random AES-256 Session Key (Content Key)
-    SDK->>SDK: Encrypt node passphrase under parent folder key
-    SDK->>SDK: Encrypt and hash (HMAC-SHA256) name
-    SDK->>SDK: Encrypt Content Key under node key
-    SDK->>API: POST /volumes/{vid}/files (Register Draft Revision)
-    API-->>SDK: Draft registered, return Block Storage URLs
-    loop For each 4MB Block
-        SDK->>PGP: Encrypt block data (AES-256-GCM SEIPDv2)
-        SDK->>PGP: Sign block data (detached signature)
-        SDK->>Store: POST block to storage endpoint with pm-storage-token
-        Store-->>SDK: Block uploaded, return block ID & hash
+    App->>SDK: upload_file_from(parent, name, size, reader)
+    SDK->>SDK: Generate node key and content key, encrypt passphrase and name, hash name
+    SDK->>API: POST v2/volumes/{vid}/files
+    API-->>SDK: Link id and draft revision id
+    SDK->>API: GET v2/volumes/{vid}/links/{id}/revisions/{rev}/verification
+    API-->>SDK: Verification code
+    loop Blocks of 4 MiB, several at once
+        SDK->>SDK: Encrypt block, sign it, make its verification token
+        SDK->>API: POST blocks (size, hash, signature, token)
+        API-->>SDK: Upload URL and pm-storage-token
+        SDK->>Store: POST ciphertext
+        Store-->>SDK: Stored
     end
-    SDK->>SDK: Compile Content Manifest (signed SHA-256 list)
-    SDK->>API: PUT /volumes/{vid}/files/{uid}/revisions/{rev_id} (Seal Revision)
-    API-->>SDK: Revision finalized
-    SDK-->>App: Return created Node info
+    SDK->>SDK: Sign the manifest of all block hashes
+    SDK->>API: PUT v2/volumes/{vid}/files/{id}/revisions/{rev}
+    API-->>SDK: Revision is active
+    SDK-->>App: Node uid
 ```
 
 1. **Generate Node & Content Keys**: The client generates a fresh node keypair (Ed25519/X25519) and a random AES-256 content key.
@@ -201,27 +193,27 @@ When streaming a file download via `download_file` or `download_file_to`:
 ```mermaid
 sequenceDiagram
     autonumber
-    participant App as Client Application
+    participant App as Application
     participant SDK as proton-drive-rs
-    participant PGP as pgp (rPGP)
     participant API as Proton API
-    participant Store as Storage Host
+    participant Store as Block storage
 
     App->>SDK: download_file(node_uid)
-    SDK->>API: GET /volumes/{vid}/files/{uid}/revisions (Fetch Revision Metadata)
-    API-->>SDK: Content key packet (PKESK), manifest, block URLs
-    SDK->>PGP: Decrypt Content Key using unlocked Node Private Key
-    SDK->>API: GET /keys (Fetch Address Keys for signature verification)
-    API-->>SDK: Public Address Keys
-    loop For each block in manifest
-        SDK->>Store: GET block ciphertext (using pm-storage-token)
-        Store-->>SDK: Ciphertext block
-        SDK->>PGP: Decrypt block (AES-256-GCM / CFB)
-        SDK->>SDK: Calculate SHA-256 of block and verify against manifest
-        SDK-->>App: Stream decrypted bytes
+    SDK->>API: POST v2/volumes/{vid}/links (link, keys, active revision)
+    API-->>SDK: Node key and content key packet
+    SDK->>SDK: Unlock node key, decrypt content key
+    SDK->>API: GET v2/volumes/{vid}/files/{id}/revisions/{rev}
+    API-->>SDK: Block URLs with tokens, hashes, manifest signature
+    loop Each block, several at once
+        SDK->>Store: GET ciphertext (pm-storage-token)
+        Store-->>SDK: Ciphertext
+        SDK->>SDK: Check SHA-256, decrypt
+        SDK-->>App: Plaintext, in order
     end
-    SDK->>PGP: Verify detached Manifest Signature
-    SDK-->>App: Download complete (signature status reported)
+    SDK->>API: GET core/v4/keys/all (the author's public keys, unless cached)
+    API-->>SDK: Public keys
+    SDK->>SDK: Verify the manifest signature
+    SDK-->>App: Done, with the signature status
 ```
 
 1. **Resolve and Decrypt Content Key**: The PKESK packet `ContentKeyPacket` is retrieved from the node metadata and decrypted using the unlocked node private key, yielding the `ContentKey` (the symmetric session key).
@@ -267,6 +259,7 @@ neither upstream SDK, original to `proton-sdk-rs` · ❌ not implemented.
 | | Key-salt Injection | ⭐ | `with_key_salts` lets a client hand in cached salts and chain an entity repository onto it, so a warm start skips the salt round-trip. |
 | | Quota | ✅ | `quota()` — used/total space with `available()` / `used_fraction()` helpers. |
 | **HTTP Client** | Retries & Jitter | ✅ | Exponential backoff for 408, 429, and 5xx, respecting `Retry-After`. |
+| | Shared Rate Limit | 🟦 | A 429 with `Retry-After` holds every request of that route, not only the one it answered. Routes are held apart, because Proton limits them apart. |
 | | Read Replay | ⭐ | A read (GET, block download, `post_query`) whose connection drops mid-request or mid-body is sent again; a write is not, because it may have been applied. |
 | | Telemetry | ✅ | Pluggable request tracking (`ITelemetry` analogue). |
 | **Drive / Volume** | Volume Resolution | ✅ | Auto-resolves volume lists; auto-creates the `my-files` root volume on first login. |
@@ -279,6 +272,8 @@ neither upstream SDK, original to `proton-sdk-rs` · ❌ not implemented.
 | | Folder Size | 🟦 | `get_folder_size` asks the server for a folder's total size (encrypted bytes) and descendant count, trashed nodes included. |
 | | Cross-volume Move | ❌ | Not supported here, and not by `proton-drive-linux` either — the C# public API throws `NotImplementedException`, and a cross-volume move means re-uploading content under the destination volume's keys. |
 | **Events / Sync** | Event Enumeration | ✅ | `enumerate_events` + `latest_event_id` per volume scope; `invalidate_caches_for_event` keeps the entity cache coherent. |
+| | Lost Access | ✅ | A volume closed to the account reports `DriveEvent::ScopeAccessLost`, and the poll loop ends. |
+| | Account Events | 🟦 | `enumerate_account_events` says when something was shared with the account or taken back (`SharedWithMeUpdated`). |
 | | Event Manager | 🟦 | Background poll loop (`EventManager`) with a broadcast channel and a foreground/background interval switch, modelled on the TS `eventScheduler`. |
 | **Uploads** | Block Uploading | ✅ | Encrypts and uploads chunks (4 MiB default) to block storage. |
 | | Streaming Upload | ✅ | Streams uploads from any type implementing `std::io::Read`. |
@@ -300,14 +295,19 @@ neither upstream SDK, original to `proton-sdk-rs` · ❌ not implemented.
 | **Sharing & Links** | Share Creation | 🟦 | `share_node` bootstraps a share on a node (no C# public API for it). |
 | | Member Management | ✅ | Invite users (`invite_users`), list members, update roles, and remove members. |
 | | Public Share Links | 🟦 | Create public shareable links (`create_public_link`) with password protection and expiry; `get_public_link`, `update_public_link` (role, custom password, expiry; the URL is kept), `remove_public_link`. |
-| | External Invites | ✅ | Invite non-Proton users (`invite_external_users`) and track registration status. |
+| | External Invites | ✅ | Invite non-Proton users (`invite_external_users`), change their role, and track registration status. |
+| | External Invite Conversion | 🟦 | Once an invitee has a Proton account, `convert_external_invitations` checks the invitation's signature and invites the account. `EventManager` does it on its own; other pollers act on `ExternalInvitationsConvertible`. |
+| | Resend Invitation Email | 🟦 | `resend_invitation_email`, `resend_external_invitation_email`. |
+| | Report Abuse | 🟦 | `report_abuse` for something shared with the account. |
 | | Bookmarks | ✅ | Save, list, and delete public link bookmarks (`create_bookmark`, `list_bookmarks`, `delete_bookmark`). A listed bookmark carries its URL, its custom password and the bookmarked item's name. |
 | | Incoming Invites | ✅ | List, accept, or reject invitations shared *with* the current user; `leave_shared_node`. |
 | | Shared Listings | ✅ | `enumerate_shared_by_me_node_uids`, `enumerate_shared_with_me` (drive and photos volumes). |
 | | Public Link (consume) | 🟦 | Open someone else's link with no Proton account (`ProtonDrivePublicLinkClient`): SRP handshake, custom passwords, browse and download the shared subtree, or walk all of it at once (`enumerate_subtree`). |
+| | Public Link malware check | 🟦 | `check_hashes` asks Proton about the SHA-1 digests of a link's files. |
 | | Public Link streaming | ⭐ | Seekable range reads over a shared file (`open_revision` → `RevisionReader::read_at`), plus thumbnails, batch enumeration and in-place session renewal — a visitor streams a large file without downloading it. No TS or C# counterpart. |
 | **Photos** | Photos Timeline | ✅ | `ProtonPhotosClient` maps photostream, timeline enumeration, and photo downloads. |
-| | Photo Uploads | ✅ | Uploading photos with `PhotoUploadMetadata` (capture time, tags, grouping). |
+| | Photo Uploads | ✅ | Uploading photos with `PhotoUploadMetadata` (capture time, tags, grouping, location, size and duration). |
+| | Photo Size & Duration | 🟦 | `PhotoProperties::media`, with `display_size` turned by the camera's orientation: enough to lay out a gallery before a picture is loaded. |
 | | Albums (read) | ✅ | List albums (`enumerate_album_node_uids`) and their photos (`enumerate_album`); album nodes carry `Node::album`. |
 | | Photo Tags | ✅ | Add/remove classification tags (`update_photos`, or `update_photos_streaming` for per-photo outcomes as they finish); `Favorite` on photos in our own timeline. |
 | | Shared Photos | ✅ | Photos/albums shared *with* us (`enumerate_shared_with_me_node_uids`, `enumerate_shared_with_me_album_uids`) and by us (`enumerate_shared_node_uids`). |

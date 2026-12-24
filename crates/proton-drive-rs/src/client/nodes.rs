@@ -27,8 +27,8 @@ use crate::dtos::{
     ReportRecentlyAccessedItem, ReportRecentlyAccessedRequest, RevisionConflict,
 };
 use crate::node::{
-    AlbumProperties, Node, NodeKind, PhotoLocation, PhotoProperties, RecentlyAccessedReportItem,
-    RevisionState,
+    AlbumProperties, Node, NodeKind, PhotoLocation, PhotoMedia, PhotoProperties,
+    RecentlyAccessedReportItem, RevisionState,
 };
 use crate::photos::PhotoTag;
 use crate::sharing::MemberRole;
@@ -588,6 +588,7 @@ impl ProtonDriveClient {
                 let mut claimed_modification_time = None;
                 let mut content_sha1 = None;
                 let mut location = None;
+                let mut media = None;
                 if let Some(node_key) = node_key.as_ref()
                     && let Some(rev) = file.active_revision.as_ref()
                     && let Some(xattr) = rev.extended_attributes.as_deref()
@@ -605,6 +606,10 @@ impl ProtonDriveClient {
                             location = attrs
                                 .location
                                 .and_then(|l| PhotoLocation::from_claimed(l.latitude, l.longitude));
+                            media = attrs.media.and_then(|m| {
+                                let orientation = attrs.camera.and_then(|c| c.orientation);
+                                PhotoMedia::from_claimed(m.width, m.height, m.duration, orientation)
+                            });
                             if let Some(common) = attrs.common {
                                 claimed_size = common.size;
                                 claimed_modification_time = common.modification_time;
@@ -641,6 +646,7 @@ impl ProtonDriveClient {
                         .map(|album| NodeUid::new(volume_id.clone(), album.album_link_id.clone()))
                         .collect(),
                     location,
+                    media,
                 });
                 NodeKind::File {
                     media_type: file.media_type.clone(),

@@ -6,7 +6,7 @@ use proton_sdk::error::{ProtonError, Result};
 use proton_sdk::ids::NodeUid;
 use proton_sdk::telemetry::TelemetryExt;
 
-use super::upload_blocks::BlockWriteResult;
+use super::upload_blocks::{BlockWriteResult, PhotoClaims};
 use super::upload_drafts::FileDraftSpec;
 use super::upload_small::{read_ahead, small_upload_should_fall_back};
 use super::{ProtonDriveClient, hmac_sha256, now_epoch_seconds};
@@ -340,7 +340,13 @@ impl ProtonDriveClient {
         };
         timer.attr("size", written.total_size);
         if let Err(error) = self
-            .seal_revision(&draft, &written, last_modification_time, None, None)
+            .seal_revision(
+                &draft,
+                &written,
+                last_modification_time,
+                None,
+                PhotoClaims::default(),
+            )
             .await
         {
             self.abandon_file_draft(&draft, &error, true).await;
@@ -593,8 +599,14 @@ impl ProtonDriveClient {
 
         let written = self.write_blocks(&draft, reader, thumbnails).await?;
         timer.attr("size", written.total_size);
-        self.seal_revision(&draft, &written, last_modification_time, None, None)
-            .await?;
+        self.seal_revision(
+            &draft,
+            &written,
+            last_modification_time,
+            None,
+            PhotoClaims::default(),
+        )
+        .await?;
 
         timer.success();
         Ok(SealedUpload {
@@ -664,7 +676,10 @@ impl ProtonDriveClient {
                 &written,
                 metadata.last_modification_time,
                 Some(photos_attributes),
-                metadata.location,
+                PhotoClaims {
+                    location: metadata.location,
+                    media: metadata.media,
+                },
             )
             .await
         {
@@ -716,7 +731,7 @@ fn build_photos_attributes(
 mod tests {
     use super::build_photos_attributes;
     use crate::client::hmac_sha256;
-    use crate::client::upload_blocks::BlockWriteResult;
+    use crate::client::upload_blocks::{BlockWriteResult, PhotoClaims};
     use proton_sdk::ids::{LinkId, VolumeId};
 
     #[test]
@@ -757,34 +772,26 @@ mod tests {
     }
 
     #[test]
-    fn photo_xattr_carries_location_only_when_set() {
-        use crate::dtos::{
-            CommonExtendedAttributes, ExtendedAttributes, LocationExtendedAttributes,
-        };
+    fn photo_xattr_carries_only_the_claims_that_are_set() {
+        use crate::node::{PhotoLocation, PhotoMedia};
 
-        let common = || CommonExtendedAttributes {
-            size: Some(3),
-            modification_time: None,
-            block_sizes: None,
-            digests: None,
-        };
-        let with = serde_json::to_value(ExtendedAttributes {
-            common: common(),
-            location: Some(LocationExtendedAttributes {
-                latitude: 64.1466,
-                longitude: -21.9426,
-            }),
-        })
-        .unwrap();
+        let json = |claims: PhotoClaims| serde_json::to_value(claims.into_attributes()).unwrap();
+        let with = json(PhotoClaims {
+            location: PhotoLocation::from_claimed(Some(64.1466), Some(-21.9426)),
+            media: PhotoMedia::from_claimed(Some(4032.0), Some(3024.0), None, Some(6.0)),
+        });
         assert_eq!(with["Location"]["Latitude"], 64.1466);
         assert_eq!(with["Location"]["Longitude"], -21.9426);
+        assert_eq!(
+            with["Media"],
+            serde_json::json!({ "Width": 4032, "Height": 3024 })
+        );
+        assert_eq!(with["Camera"], serde_json::json!({ "Orientation": 6 }));
 
-        let without = serde_json::to_value(ExtendedAttributes {
-            common: common(),
-            location: None,
-        })
-        .unwrap();
-        assert!(without.get("Location").is_none());
+        assert_eq!(
+            json(PhotoClaims::default()),
+            serde_json::json!({ "Common": {} })
+        );
     }
 
     #[test]

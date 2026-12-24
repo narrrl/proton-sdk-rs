@@ -350,4 +350,36 @@ mod tests {
         assert_eq!(location.latitude, Some(52.52));
         assert_eq!(location.longitude, Some(-13.405));
     }
+
+    /// The media block is read when it is there, and one of a shape this SDK
+    /// does not know costs neither the size nor the digest beside it.
+    #[test]
+    fn extended_attributes_carry_media_and_survive_an_odd_one() {
+        let node = generate_node_key().expect("generate node key");
+        let read = |xattr: &str| {
+            let armored = node
+                .key
+                .encrypt_and_sign(&node.key, xattr.as_bytes(), false, true)
+                .expect("encrypt xattr");
+            decrypt_xattr(&node.key, &armored)
+        };
+
+        let attrs = read(
+            r#"{"Common":{"Size":1},"Media":{"Width":4032,"Height":3024,"Duration":1.5},"Camera":{"Device":"Pixel","Orientation":6}}"#,
+        );
+        let media = attrs.media.expect("media present");
+        assert_eq!(media.width, Some(4032.0));
+        assert_eq!(media.duration, Some(1.5));
+        assert_eq!(attrs.camera.and_then(|c| c.orientation), Some(6.0));
+
+        let odd = read(r#"{"Common":{"Size":1},"Media":{"Width":"wide"},"Camera":"Pixel"}"#);
+        assert!(odd.media.is_none());
+        assert!(odd.camera.is_none());
+        assert_eq!(odd.common.and_then(|c| c.size), Some(1));
+        assert!(
+            read(r#"{"Common":{"Size":1},"Media":null}"#)
+                .media
+                .is_none()
+        );
+    }
 }

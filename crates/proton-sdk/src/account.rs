@@ -23,6 +23,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
+use crate::api::ResponseCode;
 use crate::crypto::{self, PrivateKey, PublicKey};
 use crate::error::{ProtonError, Result};
 use crate::http::ApiHttpClient;
@@ -307,7 +308,8 @@ impl AccountClient {
     /// Active public keys for an email address, used to verify authorship
     /// signatures. Mirrors C# `AddressOperations.GetPublicKeysAsync`:
     /// `core/v4/keys/all?InternalOnly=1&Email=…`, keeping only keys whose
-    /// `Flags` mark them not-compromised. Cached per email.
+    /// `Flags` mark them not-compromised. Cached per email; a lookup that failed
+    /// is not, so the next call asks again.
     ///
     /// Because verification is non-fatal, a resolution failure (unknown
     /// address, external domain, transport error) is logged and yields an empty
@@ -346,6 +348,22 @@ impl AccountClient {
     }
 
     async fn look_up_public_keys(&self, email: &str) -> Vec<PublicKey> {
+        match self.fetch_public_keys(email).await {
+            Ok(keys) => keys,
+            Err(e) => {
+                tracing::warn!(%email, error = %e, "failed to resolve public keys; treating as unverified");
+                Vec::new()
+            }
+        }
+    }
+
+    /// The public keys of `email` as the server has them now, past the cache.
+    ///
+    /// Empty when the address has no Proton account, and an error when the
+    /// server could not say. [`public_keys`](Self::public_keys) answers "none"
+    /// to both, which is right for checking a signature and wrong for deciding
+    /// whether somebody has an account.
+    pub async fn fetch_public_keys(&self, email: &str) -> Result<Vec<PublicKey>> {
         let path = format!(
             "core/v4/keys/all?InternalOnly=1&Email={}",
             encode_query_component(email)
@@ -356,6 +374,16 @@ impl AccountClient {
             .get::<AddressPublicKeyListResponse>(&path)
             .await
         {
+            // C# `AddressOperations.GetPublicKeysAsync`: no such address here.
+            Err(ProtonError::Api(e))
+                if matches!(
+                    e.code,
+                    ResponseCode::AddressMissing | ResponseCode::DomainExternal
+                ) =>
+            {
+                Vec::new()
+            }
+            Err(e) => return Err(e),
             Ok(response) => response
                 .address
                 .keys
@@ -369,10 +397,6 @@ impl AccountClient {
                     }
                 })
                 .collect::<Vec<_>>(),
-            Err(e) => {
-                tracing::warn!(%email, error = %e, "failed to resolve public keys; treating as unverified");
-                Vec::new()
-            }
         };
 
         self.inner
@@ -381,7 +405,7 @@ impl AccountClient {
             .await
             .public_keys
             .insert(email.to_string(), keys.clone());
-        keys
+        Ok(keys)
     }
 
     /// Total account storage usage (`core/v4/users`).
@@ -650,6 +674,29 @@ mod tests {
         futures::future::join_all(asked).await;
         assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(client.inner.key_lookups.lock().unwrap().is_empty());
+    }
+
+    /// An address without a Proton account has no keys. A lookup that failed
+    /// says nothing, and must not pass for that: `invite_users` would invite a
+    /// Proton user as somebody without an account.
+    #[tokio::test]
+    async fn a_failed_key_lookup_is_not_taken_for_no_account() {
+        let (external, _) =
+            session_serving(r#"{"Code":33102,"Error":"no such address"}"#.to_owned()).await;
+        let client = AccountClient::new(&external, b"password".to_vec());
+        assert!(client.fetch_public_keys("a@b.c").await.unwrap().is_empty());
+
+        let (failing, served) =
+            session_serving(r#"{"Code":2000,"Error":"try later"}"#.to_owned()).await;
+        let client = AccountClient::new(&failing, b"password".to_vec());
+        assert!(client.fetch_public_keys("a@b.c").await.is_err());
+        client.public_keys("a@b.c").await;
+        client.public_keys("a@b.c").await;
+        assert_eq!(
+            served.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "the failure was remembered"
+        );
     }
 
     /// A session pointed at a loopback server that answers every request with

@@ -614,7 +614,8 @@ pub fn accept_invitation(
 /// The invitee has no Proton key to encrypt the share session key to, so instead
 /// the inviter signs the payload `"{invitee_email}|{base64(share session key)}"`
 /// under the `drive.share-member.external-invitation` context. When the invitee
-/// later signs up, the server can bind the pending invitation to their new key.
+/// later signs up, a client of the share's admin checks this signature and
+/// replaces the invitation by one encrypted to their new key.
 /// Returns the base64 signature the external-invitations endpoint expects.
 /// Mirrors JS `encryptExternalInvitation`.
 pub fn encrypt_external_invitation(
@@ -622,16 +623,41 @@ pub fn encrypt_external_invitation(
     inviter_key: &PrivateKey,
     invitee_email: &str,
 ) -> Result<String, CryptoError> {
-    let payload = format!(
-        "{invitee_email}|{}",
-        BASE64.encode(share_session_key.export()?)
-    );
+    let payload = external_invitation_payload(share_session_key, invitee_email)?;
     let signature = sign_detached_binary_with_context(
         inviter_key,
         payload.as_bytes(),
         SHARING_EXTERNAL_INVITATION_CONTEXT,
     )?;
     Ok(BASE64.encode(&signature))
+}
+
+/// Check the signature [`encrypt_external_invitation`] made, against the
+/// inviter's keys in `ring`. Mirrors JS `verifyExternalInvitation`.
+pub fn verify_external_invitation(
+    share_session_key: &super::content::ContentKey,
+    invitee_email: &str,
+    signature: &str,
+    ring: &super::VerificationKeyRing,
+) -> Result<super::VerificationStatus, CryptoError> {
+    let payload = external_invitation_payload(share_session_key, invitee_email)?;
+    Ok(super::verify_detached_with_context(
+        signature,
+        payload.as_bytes(),
+        ring,
+        SHARING_EXTERNAL_INVITATION_CONTEXT,
+    ))
+}
+
+/// What the inviter signs for an invitee without a Proton key.
+fn external_invitation_payload(
+    share_session_key: &super::content::ContentKey,
+    invitee_email: &str,
+) -> Result<String, CryptoError> {
+    Ok(format!(
+        "{invitee_email}|{}",
+        BASE64.encode(share_session_key.export()?)
+    ))
 }
 
 /// Inline encrypt-and-sign against a selected recipient public key.
@@ -708,6 +734,42 @@ mod tests {
             salts.push(*salt);
         }
         assert_ne!(salts[0], salts[1], "each half has a salt of its own");
+    }
+
+    #[test]
+    fn an_external_invitation_is_bound_to_its_invitee_share_and_inviter() {
+        use crate::crypto::{ContentKey, VerificationKeyRing, VerificationStatus};
+
+        let inviter = generate_node_key().unwrap();
+        let other = generate_node_key().unwrap();
+        let share = ContentKey::generate();
+        let ring = VerificationKeyRing::from_private(&inviter.key);
+        let signature =
+            encrypt_external_invitation(&share, &inviter.key, "new@example.com").unwrap();
+        let check = |share: &ContentKey, email: &str, ring: &VerificationKeyRing| {
+            verify_external_invitation(share, email, &signature, ring).unwrap()
+        };
+
+        assert_eq!(
+            check(&share, "new@example.com", &ring),
+            VerificationStatus::Ok
+        );
+        assert_eq!(
+            check(&share, "other@example.com", &ring),
+            VerificationStatus::Failed
+        );
+        assert_eq!(
+            check(&ContentKey::generate(), "new@example.com", &ring),
+            VerificationStatus::Failed
+        );
+        assert_eq!(
+            check(
+                &share,
+                "new@example.com",
+                &VerificationKeyRing::from_private(&other.key)
+            ),
+            VerificationStatus::Failed
+        );
     }
 
     #[test]

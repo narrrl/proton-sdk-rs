@@ -4,8 +4,11 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use proton_sdk::crypto::{
-    ContentKey, PrivateKey, build_standard_share_material, encrypt_invitation,
+    ContentKey, PrivateKey, build_standard_share_material, decrypt_armored_with_keys,
+    encrypt_invitation,
 };
 use proton_sdk::error::{ProtonError, Result};
 use proton_sdk::ids::{NodeUid, ShareId, ShareMembershipId, VolumeId};
@@ -18,10 +21,13 @@ use crate::crypto::decrypt_link_blocking;
 use crate::dtos::{
     ContextShareResponse, CreateShareRequest, CreateShareResponse, EditorsCanShareRequest,
     InviteEmailDetailsDto, InviteProtonUserInvitationDto, InviteProtonUserRequest,
-    InviteProtonUserResponse, ShareMembersResponse, ShareMembershipSummaryDto, ShareResponse,
-    ShareTargetType, SharedByMeResponse, SharedWithMeResponse, UpdatePermissionsRequest,
+    InviteProtonUserResponse, ShareAbuseReportRequest, ShareMembersResponse,
+    ShareMembershipSummaryDto, ShareResponse, ShareTargetType, SharedByMeResponse,
+    SharedWithMeResponse, UpdatePermissionsRequest,
 };
-use crate::sharing::{MemberRole, ShareInvitation, ShareMember, ShareMembership, SharedWithMeItem};
+use crate::sharing::{
+    AbuseCategory, MemberRole, ShareInvitation, ShareMember, ShareMembership, SharedWithMeItem,
+};
 
 impl ProtonDriveClient {
     /// Resolve the highest share through which `uid` is reached.
@@ -245,6 +251,76 @@ impl ProtonDriveClient {
             })?;
 
         self.remove_share_member(&membership.share_id, &membership.membership_id)
+            .await?;
+        timer.success();
+        Ok(())
+    }
+
+    /// Report something shared with us to Proton.
+    ///
+    /// **This lets Proton read it.** The report carries the share's decrypted
+    /// passphrase, which opens everything in the share, and it states that it is
+    /// made in good faith. Call it only after the user has asked for exactly
+    /// this. `message` is required for some categories, see
+    /// [`AbuseCategory::needs_message`]; `reply_to` is an address Proton may
+    /// write to.
+    ///
+    /// Ported from TS `SharingManagement.reportAbuse` (`POST report/share`).
+    /// Refuses a node on our own volumes: nobody shared it with us.
+    pub async fn report_abuse(
+        &self,
+        uid: &NodeUid,
+        category: AbuseCategory,
+        message: Option<&str>,
+        reply_to: Option<&str>,
+    ) -> Result<()> {
+        let mut timer = self.telemetry.start("report_abuse");
+        let message = message.filter(|text| !text.trim().is_empty());
+        if category.needs_message() && message.is_none() {
+            return Err(ProtonError::invalid_operation(
+                "a report of this category needs a message",
+            ));
+        }
+        if self.is_own_volume(&uid.volume_id).await {
+            return Err(ProtonError::invalid_operation(
+                "you can report only an item that is shared with you",
+            ));
+        }
+
+        let share_id = self.context_share_id(uid).await?;
+        let response: ShareResponse = self.http.get(&format!("shares/{share_id}")).await?;
+        let keys = self
+            .account
+            .address_private_keys(&response.share.address_id)
+            .await?;
+        let passphrase = decrypt_armored_with_keys(&response.share.passphrase, &keys)?;
+        let session_key = keys
+            .iter()
+            .find_map(|key| {
+                key.recover_message_session_key(&response.share.passphrase)
+                    .ok()
+            })
+            .map(|key| key.export())
+            .transpose()?;
+
+        let _: proton_sdk::api::ApiResponse = self
+            .http
+            .post(
+                "report/share",
+                &ShareAbuseReportRequest {
+                    share_passphrase: BASE64.encode(passphrase),
+                    member_session_key: session_key.map(|key| BASE64.encode(key)),
+                    share_id: &share_id,
+                    category: category.as_str(),
+                    bona_fide: true,
+                    message,
+                    email: reply_to,
+                    share_url: None,
+                    share_url_password: None,
+                    link_id: Some(&uid.link_id),
+                    revision_id: None,
+                },
+            )
             .await?;
         timer.success();
         Ok(())

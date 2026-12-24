@@ -57,7 +57,7 @@ mod tests {
                     block_sizes: None,
                     digests: None,
                 },
-                location: None,
+                ..ExtendedAttributes::default()
             };
             let json = serde_json::to_vec(&attrs).unwrap();
             let encrypted = node
@@ -78,7 +78,7 @@ mod tests {
                 block_sizes: None,
                 digests: None,
             },
-            location: None,
+            ..ExtendedAttributes::default()
         };
         assert_eq!(
             serde_json::to_value(attrs).unwrap(),

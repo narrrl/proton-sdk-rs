@@ -217,3 +217,23 @@ fn enumerate_folder_children_light_is_spawnable(
 ) -> JoinHandle<proton_sdk::error::Result<Vec<proton_drive_rs::Node>>> {
     tokio::spawn(async move { client.enumerate_folder_children_light(&folder).await })
 }
+
+/// The poll loop converts invitations on its own, so both run in a task.
+fn event_manager_is_spawnable(manager: proton_drive_rs::EventManager) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        manager.run().await;
+    })
+}
+
+fn convert_external_invitations_is_spawnable(
+    client: ProtonDriveClient,
+    uid: NodeUid,
+) -> JoinHandle<proton_sdk::error::Result<proton_drive_rs::ConvertedInvitations>> {
+    tokio::spawn(async move { client.convert_external_invitations(&uid).await })
+}
+
+fn enumerate_account_events_is_spawnable(
+    client: ProtonDriveClient,
+) -> JoinHandle<proton_sdk::error::Result<Vec<proton_drive_rs::DriveEvent>>> {
+    tokio::spawn(async move { client.enumerate_account_events(None).await })
+}

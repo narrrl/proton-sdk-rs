@@ -857,6 +857,41 @@ pub struct DecryptedExtendedAttributes {
     /// EXIF. Only photos carry it, and not every client writes it.
     #[serde(rename = "Location", default)]
     pub location: Option<DecryptedLocationExtendedAttributes>,
+    /// Size and length of a photo or video.
+    #[serde(rename = "Media", default, deserialize_with = "lenient")]
+    pub media: Option<DecryptedMediaExtendedAttributes>,
+    #[serde(rename = "Camera", default, deserialize_with = "lenient")]
+    pub camera: Option<DecryptedCameraExtendedAttributes>,
+}
+
+/// `Media` in the decrypted `XAttr` payload. Numbers of any kind: JavaScript
+/// clients write what their decoder gave them.
+#[derive(Debug, Default, Deserialize)]
+pub struct DecryptedMediaExtendedAttributes {
+    #[serde(rename = "Width", default)]
+    pub width: Option<f64>,
+    #[serde(rename = "Height", default)]
+    pub height: Option<f64>,
+    #[serde(rename = "Duration", default)]
+    pub duration: Option<f64>,
+}
+
+/// `Camera` in the decrypted `XAttr` payload.
+#[derive(Debug, Default, Deserialize)]
+pub struct DecryptedCameraExtendedAttributes {
+    #[serde(rename = "Orientation", default)]
+    pub orientation: Option<f64>,
+}
+
+/// An optional value that does not fail its neighbours: one of a shape this SDK
+/// does not know reads as absent. The size and digest beside it matter more.
+fn lenient<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 /// `Location` in the decrypted `XAttr` payload: WGS 84 decimal degrees.
@@ -1647,7 +1682,7 @@ pub struct PhotosAttributesDto {
 
 /// The decrypted `XAttr` JSON payload for a revision (encrypted to the node key
 /// before upload). Mirrors C# `ExtendedAttributes` / `CommonExtendedAttributes`.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct ExtendedAttributes {
     #[serde(rename = "Common")]
     pub common: CommonExtendedAttributes,
@@ -1655,6 +1690,34 @@ pub struct ExtendedAttributes {
     /// Only photo uploads set it; omitted otherwise.
     #[serde(rename = "Location", skip_serializing_if = "Option::is_none")]
     pub location: Option<LocationExtendedAttributes>,
+    /// Size and length of a photo or video (TS `AdditionalNodeMetadata.Media`).
+    #[serde(rename = "Media", skip_serializing_if = "Option::is_none")]
+    pub media: Option<MediaExtendedAttributes>,
+    /// TS `AdditionalNodeMetadata.Camera`, of which only the orientation is
+    /// written.
+    #[serde(rename = "Camera", skip_serializing_if = "Option::is_none")]
+    pub camera: Option<CameraExtendedAttributes>,
+}
+
+/// `Media` in the `XAttr` payload, as stored in the file: a picture its camera
+/// marked as rotated has the sides of the unrotated one.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct MediaExtendedAttributes {
+    #[serde(rename = "Width", skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(rename = "Height", skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    /// Seconds.
+    #[serde(rename = "Duration", skip_serializing_if = "Option::is_none")]
+    pub duration: Option<f64>,
+}
+
+/// `Camera` in the upload-side `XAttr` payload.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct CameraExtendedAttributes {
+    /// The EXIF orientation, 1 to 8.
+    #[serde(rename = "Orientation")]
+    pub orientation: u8,
 }
 
 /// `Location` in the upload-side `XAttr` payload: WGS 84 decimal degrees.
@@ -1670,7 +1733,7 @@ pub struct LocationExtendedAttributes {
 /// property is nullable): a file-upload seal sets size/block-sizes/digests and
 /// optionally a modification time, while a folder create sets only the
 /// modification time. Unset fields are omitted from the JSON.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct CommonExtendedAttributes {
     #[serde(rename = "Size", skip_serializing_if = "Option::is_none")]
     pub size: Option<i64>,
@@ -1714,6 +1777,49 @@ pub struct VolumeEventListResponse {
     /// Continuity lost — caller must resync from server state.
     #[serde(rename = "Refresh")]
     pub refresh_required: bool,
+    /// Nodes with external invitations whose invitee has registered since.
+    #[serde(
+        rename = "ConvertibleExternalInvitations",
+        default,
+        deserialize_with = "null_as_default"
+    )]
+    pub convertible_external_invitations: Vec<ConvertibleExternalInvitationDto>,
+}
+
+/// `LinkIDDto` in [`VolumeEventListResponse`].
+#[derive(Debug, Deserialize)]
+pub struct ConvertibleExternalInvitationDto {
+    #[serde(rename = "LinkID")]
+    pub link_id: LinkId,
+}
+
+/// `GET core/v4/events/latest`.
+#[derive(Debug, Deserialize)]
+pub struct LatestAccountEventResponse {
+    #[serde(rename = "EventID")]
+    pub event_id: DriveEventId,
+}
+
+/// `GET core/v5/events/{cursor}`, reduced to what concerns Drive. TS
+/// `CoreApiEvent`.
+#[derive(Debug, Deserialize)]
+pub struct AccountEventResponse {
+    #[serde(rename = "EventID")]
+    pub event_id: DriveEventId,
+    /// A bit per app; anything but 0 means the feed skipped something.
+    #[serde(rename = "Refresh", default, deserialize_with = "null_as_default")]
+    pub refresh: i64,
+    #[serde(rename = "More", default, deserialize_with = "null_as_default")]
+    pub more: i32,
+    #[serde(rename = "DriveShareRefresh", default)]
+    pub drive_share_refresh: Option<DriveShareRefreshDto>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DriveShareRefreshDto {
+    /// 2 = the shares this account can open have changed.
+    #[serde(rename = "Action", default)]
+    pub action: Option<i32>,
 }
 
 /// A single volume event. C# `VolumeEventDto`.
@@ -1760,6 +1866,9 @@ pub struct ShareResponse {
         deserialize_with = "null_as_default"
     )]
     pub editors_can_share: bool,
+    /// Email of the account that made the share.
+    #[serde(rename = "Creator", default)]
+    pub creator: Option<String>,
 }
 
 /// `GET v2/sharedwithme` — one page of the items other users share with us.
@@ -2009,6 +2118,23 @@ pub struct FolderSizeResponse {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hash_check_reads_results_and_errors() {
+        let response: super::HashCheckResponse = serde_json::from_str(
+            r#"{"Code":1000,"Results":[{"Hash":"aa","Safe":true},{"Hash":"bb","Safe":false}],
+                "Errors":[{"Hash":"cc","Error":"not now"}]}"#,
+        )
+        .unwrap();
+        let read: Vec<_> = response
+            .results
+            .iter()
+            .map(|r| (r.hash.as_str(), r.safe))
+            .collect();
+        assert_eq!(read, [("aa", true), ("bb", false)]);
+        assert_eq!(response.errors[0].hash, "cc");
+        assert_eq!(response.errors[0].error, "not now");
+    }
+
     #[test]
     fn revision_thumbnails_are_asked_for_and_answered_by_revision() {
         let request = super::RevisionThumbnailListRequest {
@@ -2615,9 +2741,79 @@ pub struct ExternalInvitationResponseDto {
     pub permissions: Option<i32>,
     #[serde(rename = "CreateTime", default, deserialize_with = "null_as_default")]
     pub create_time: i64,
-    /// `1` = pending (invitee has no Proton account yet), else user-registered.
+    /// `1` = pending (invitee has no Proton account yet), `2` = registered.
     #[serde(rename = "State", default, deserialize_with = "null_as_default")]
     pub state: i32,
+    /// Base64 signature of the inviter, see `verify_external_invitation`.
+    #[serde(
+        rename = "ExternalInvitationSignature",
+        default,
+        deserialize_with = "null_as_default"
+    )]
+    pub signature: String,
+}
+
+/// `POST report/share`. TS `ShareAbuseReportDto`.
+#[derive(Serialize)]
+pub struct ShareAbuseReportRequest<'a> {
+    /// The share key's passphrase, decrypted, in base64: it lets Proton open
+    /// what is reported.
+    #[serde(rename = "SharePassphrase")]
+    pub share_passphrase: String,
+    /// The session key our membership holds, in base64: proof that the share
+    /// was really shared with us.
+    #[serde(rename = "MemberSessionKey")]
+    pub member_session_key: Option<String>,
+    #[serde(rename = "ShareID")]
+    pub share_id: &'a ShareId,
+    #[serde(rename = "AbuseCategory")]
+    pub category: &'static str,
+    #[serde(rename = "BonaFide")]
+    pub bona_fide: bool,
+    #[serde(rename = "ReporterMessage")]
+    pub message: Option<&'a str>,
+    #[serde(rename = "ReporterEmail")]
+    pub email: Option<&'a str>,
+    #[serde(rename = "ShareURL")]
+    pub share_url: Option<&'a str>,
+    #[serde(rename = "ShareURLPassword")]
+    pub share_url_password: Option<&'a str>,
+    #[serde(rename = "LinkID")]
+    pub link_id: Option<&'a LinkId>,
+    #[serde(rename = "RevisionID")]
+    pub revision_id: Option<&'a str>,
+}
+
+/// `POST urls/{token}/security`. TS `SecurityRequestDto`.
+#[derive(Debug, Serialize)]
+pub struct HashCheckRequest<'a> {
+    #[serde(rename = "Hashes")]
+    pub hashes: &'a [String],
+}
+
+/// TS `SecurityResponseDto`: a result or an error for each hash asked about.
+#[derive(Debug, Deserialize)]
+pub struct HashCheckResponse {
+    #[serde(rename = "Results", default, deserialize_with = "null_as_default")]
+    pub results: Vec<HashCheckResultDto>,
+    #[serde(rename = "Errors", default, deserialize_with = "null_as_default")]
+    pub errors: Vec<HashCheckErrorDto>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct HashCheckResultDto {
+    #[serde(rename = "Hash")]
+    pub hash: String,
+    #[serde(rename = "Safe")]
+    pub safe: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct HashCheckErrorDto {
+    #[serde(rename = "Hash")]
+    pub hash: String,
+    #[serde(rename = "Error")]
+    pub error: String,
 }
 
 // ---------------------------------------------------------------------------

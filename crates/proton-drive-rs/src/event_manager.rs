@@ -200,9 +200,13 @@ impl EventManager {
         }
     }
 
-    /// Poll the scope forever: at each interval, drain events from the cursor,
+    /// Poll the scope: at each interval, drain events from the cursor,
     /// invalidate the client's caches, publish each event, and persist the new
-    /// cursor. Returns only if the cursor cannot be resolved at all.
+    /// cursor. Returns when access to the scope is lost, after publishing
+    /// [`DriveEvent::ScopeAccessLost`]: polling on would only be refused again.
+    ///
+    /// Invitations to people who have registered since are converted here, as
+    /// the TS SDK does on the same event.
     ///
     /// Runs as a task; hold the manager in an `Arc` and spawn a clone:
     /// `let m = mgr.clone(); tokio::spawn(async move { m.run().await });`.
@@ -237,6 +241,13 @@ impl EventManager {
                 if let Err(e) = self.client.invalidate_caches_for_event(event).await {
                     warn!(error = %e, "cache invalidation for event failed");
                 }
+                if let DriveEvent::ExternalInvitationsConvertible { node_uids, .. } = event {
+                    for uid in node_uids {
+                        if let Err(e) = self.client.convert_external_invitations(uid).await {
+                            warn!(%uid, error = %e, "converting external invitations failed");
+                        }
+                    }
+                }
                 // A send with no live receivers returns Err; that is normal (the
                 // cache invalidation above is the load-bearing effect), so ignore
                 // it rather than treat "nobody is listening" as a failure.
@@ -248,6 +259,10 @@ impl EventManager {
                 && let Err(e) = self.store.save(cursor).await
             {
                 warn!(error = %e, "persist event cursor failed");
+            }
+            if matches!(events.last(), Some(DriveEvent::ScopeAccessLost { .. })) {
+                info!(scope = %self.scope, "access to the event scope is lost; polling stops");
+                return;
             }
         }
     }
@@ -265,6 +280,36 @@ mod tests {
         let id = DriveEventId::new("evt-42");
         store.save(&id).await.unwrap();
         assert_eq!(store.load().await.unwrap(), Some(id));
+    }
+
+    /// Polling a volume that was closed to us ends, after its subscribers heard.
+    #[tokio::test]
+    async fn polling_stops_when_access_is_lost() {
+        let (client, _) = crate::client::test_server::client_answering(|_| {
+            (422, serde_json::json!({ "Code": 2501, "Error": "gone" }))
+        })
+        .await;
+        let store = Arc::new(MemoryCursorStore::default());
+        store.save(&DriveEventId::new("evt-1")).await.unwrap();
+        let manager = EventManager::with_config(
+            client,
+            DriveEventScopeId::new(proton_sdk::ids::VolumeId::new("vol")),
+            store,
+            EventManagerConfig {
+                foreground_interval: Duration::from_millis(1),
+                ..EventManagerConfig::default()
+            },
+        );
+        let mut events = manager.subscribe();
+
+        tokio::time::timeout(Duration::from_secs(10), manager.run())
+            .await
+            .expect("the poll loop goes on");
+
+        assert!(matches!(
+            events.recv().await,
+            Ok(DriveEvent::ScopeAccessLost { .. })
+        ));
     }
 
     #[test]

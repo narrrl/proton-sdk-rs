@@ -141,6 +141,8 @@ struct Inner {
     /// Serializes token refreshes. Held across the refresh network call, so it
     /// must be the async mutex; readers of `tokens` never touch it.
     refresh: Mutex<()>,
+    /// Routes the server asked to leave alone for a while.
+    holds: Holds,
     /// Telemetry sink for per-request events. Interior-mutable because the
     /// client is already shared (cloned into the Drive client) by the time a
     /// caller attaches a sink via [`ApiHttpClient::set_telemetry`]. Defaults to
@@ -169,6 +171,7 @@ impl ApiHttpClient {
                 session_id,
                 tokens: std::sync::RwLock::new(Arc::new(tokens)),
                 refresh: Mutex::new(()),
+                holds: Holds::default(),
                 telemetry: std::sync::Mutex::new(NoopTelemetry::shared()),
                 on_tokens_refreshed: std::sync::Mutex::new(None),
             }),
@@ -274,8 +277,11 @@ impl ApiHttpClient {
     /// blocking decrypt task.
     pub async fn get_storage_blob(&self, url: &str, token: &str) -> Result<Bytes> {
         let mut timer = self.telemetry().start("storage_download");
-        let Buffered { status, bytes, .. } =
-            send_retrying(&self.inner.config.retry_policy, Replay::Safe, || {
+        let Buffered { status, bytes, .. } = send_retrying(
+            &self.inner.config.retry_policy,
+            Replay::Safe,
+            self.inner.holds.route(STORAGE_ROUTE),
+            || {
                 // Override the client-level (API) timeout: a 4 MiB block on a slow
                 // uplink legitimately outruns the 30s JSON budget.
                 let mut request = self
@@ -289,8 +295,9 @@ impl ApiHttpClient {
                         request.header(reqwest::header::USER_AGENT, &self.inner.config.user_agent);
                 }
                 request
-            })
-            .await?;
+            },
+        )
+        .await?;
         timer.attr("status", status.as_u16());
 
         // Success bodies are raw block bytes (not JSON); only error responses
@@ -328,8 +335,11 @@ impl ApiHttpClient {
 
         let blob_len = blob.len() as u64;
         let mut timer = self.telemetry().start("storage_upload");
-        let Buffered { status, bytes, .. } =
-            send_retrying(&self.inner.config.retry_policy, Replay::Block, || {
+        let Buffered { status, bytes, .. } = send_retrying(
+            &self.inner.config.retry_policy,
+            Replay::Block,
+            self.inner.holds.route(STORAGE_ROUTE),
+            || {
                 let body = reqwest::Body::from(blob.clone());
                 let part = reqwest::multipart::Part::stream_with_length(body, blob_len)
                     .file_name("blob")
@@ -350,8 +360,9 @@ impl ApiHttpClient {
                         request.header(reqwest::header::USER_AGENT, &self.inner.config.user_agent);
                 }
                 request
-            })
-            .await?;
+            },
+        )
+        .await?;
         timer.attr("status", status.as_u16());
 
         if let Ok(envelope) = serde_json::from_slice::<ApiResponse>(&bytes) {
@@ -537,7 +548,9 @@ impl ApiHttpClient {
             self.route_prefix,
             path.trim_start_matches('/')
         );
-        send_retrying(&self.inner.config.retry_policy, replay, || {
+        let route = endpoint(&format!("{} {}{path}", method, self.route_prefix));
+        let hold = self.inner.holds.route(&route);
+        send_retrying(&self.inner.config.retry_policy, replay, hold, || {
             let mut request = self
                 .inner
                 .http
@@ -574,35 +587,42 @@ impl ApiHttpClient {
             self.route_prefix,
             path.trim_start_matches('/')
         );
-        send_retrying(&self.inner.config.retry_policy, Replay::Unsafe, || {
-            let metadata_part = reqwest::multipart::Part::bytes(metadata.to_vec())
-                .file_name("Metadata")
-                .mime_str("application/json")
-                .expect("application/json is a valid MIME type");
-            let mut form = reqwest::multipart::Form::new().part("Metadata", metadata_part);
-            for (name, bytes) in binary_parts {
-                let part = reqwest::multipart::Part::bytes(bytes.clone())
-                    .file_name(name.clone())
-                    .mime_str("application/octet-stream")
-                    .expect("octet-stream is a valid MIME type");
-                form = form.part(name.clone(), part);
-            }
-            let mut request = self
-                .inner
-                .http
-                .post(&url)
-                .timeout(self.inner.config.storage_timeout)
-                .header(SESSION_ID_HEADER, self.inner.session_id.as_str())
-                .header(APP_VERSION_HEADER, &self.inner.config.app_version)
-                .header(reqwest::header::ACCEPT, API_CONTENT_TYPE)
-                .bearer_auth(access_token)
-                .multipart(form);
-            if !self.inner.config.user_agent.is_empty() {
-                request =
-                    request.header(reqwest::header::USER_AGENT, &self.inner.config.user_agent);
-            }
-            request
-        })
+        let route = endpoint(&format!("POST {}{path}", self.route_prefix));
+        let hold = self.inner.holds.route(&route);
+        send_retrying(
+            &self.inner.config.retry_policy,
+            Replay::Unsafe,
+            hold,
+            || {
+                let metadata_part = reqwest::multipart::Part::bytes(metadata.to_vec())
+                    .file_name("Metadata")
+                    .mime_str("application/json")
+                    .expect("application/json is a valid MIME type");
+                let mut form = reqwest::multipart::Form::new().part("Metadata", metadata_part);
+                for (name, bytes) in binary_parts {
+                    let part = reqwest::multipart::Part::bytes(bytes.clone())
+                        .file_name(name.clone())
+                        .mime_str("application/octet-stream")
+                        .expect("octet-stream is a valid MIME type");
+                    form = form.part(name.clone(), part);
+                }
+                let mut request = self
+                    .inner
+                    .http
+                    .post(&url)
+                    .timeout(self.inner.config.storage_timeout)
+                    .header(SESSION_ID_HEADER, self.inner.session_id.as_str())
+                    .header(APP_VERSION_HEADER, &self.inner.config.app_version)
+                    .header(reqwest::header::ACCEPT, API_CONTENT_TYPE)
+                    .bearer_auth(access_token)
+                    .multipart(form);
+                if !self.inner.config.user_agent.is_empty() {
+                    request =
+                        request.header(reqwest::header::USER_AGENT, &self.inner.config.user_agent);
+                }
+                request
+            },
+        )
         .await
     }
 
@@ -748,8 +768,11 @@ pub async fn get_unauthenticated_observed<T: DeserializeOwned>(
     let base_url = ensure_trailing_slash(&config.base_url);
     let url = format!("{}{}", base_url, path.trim_start_matches('/'));
 
-    let (response, sends) =
-        counting_sends(send_retrying(&config.retry_policy, Replay::Safe, || {
+    let (response, sends) = counting_sends(send_retrying(
+        &config.retry_policy,
+        Replay::Safe,
+        Hold::default(),
+        || {
             let mut request = http
                 .get(&url)
                 .header(APP_VERSION_HEADER, &config.app_version)
@@ -758,8 +781,9 @@ pub async fn get_unauthenticated_observed<T: DeserializeOwned>(
                 request = request.header(reqwest::header::USER_AGENT, &config.user_agent);
             }
             request
-        }))
-        .await;
+        },
+    ))
+    .await;
     if let Some(timer) = timer.as_mut() {
         timer.attr("attempts", sends);
     }
@@ -831,8 +855,11 @@ pub async fn post_unauthenticated_observed<B: Serialize, T: DeserializeOwned>(
     let base_url = ensure_trailing_slash(&config.base_url);
     let url = format!("{}{}", base_url, path.trim_start_matches('/'));
 
-    let (response, sends) =
-        counting_sends(send_retrying(&config.retry_policy, Replay::Unsafe, || {
+    let (response, sends) = counting_sends(send_retrying(
+        &config.retry_policy,
+        Replay::Unsafe,
+        Hold::default(),
+        || {
             let mut request = http
                 .post(&url)
                 .header(APP_VERSION_HEADER, &config.app_version)
@@ -847,8 +874,9 @@ pub async fn post_unauthenticated_observed<B: Serialize, T: DeserializeOwned>(
                     .header(HV_TOKEN_TYPE_HEADER, &hv.method);
             }
             request
-        }))
-        .await;
+        },
+    ))
+    .await;
     if let Some(timer) = timer.as_mut() {
         timer.attr("attempts", sends);
     }
@@ -1020,19 +1048,37 @@ async fn counting_sends<F: std::future::Future>(call: F) -> (F::Output, u32) {
 /// a phone does that when the OS closes a pooled connection or the network
 /// changes. A `Retry-After` header (delta-seconds) is honoured, up
 /// to `policy.max_retry_after`; otherwise the delay is exponential backoff with
-/// full jitter. Non-retryable
+/// full jitter. With a 429 it holds every request that shares `hold`, not only
+/// this one: see [`Hold`]. Non-retryable
 /// responses and errors — including ordinary 4xx and the 401 that drives token
 /// refresh — pass straight through to the caller untouched.
-async fn send_retrying<F>(policy: &RetryPolicy, replay: Replay, build: F) -> Result<Buffered>
+async fn send_retrying<F>(
+    policy: &RetryPolicy,
+    replay: Replay,
+    hold: Hold,
+    build: F,
+) -> Result<Buffered>
 where
     F: Fn() -> reqwest::RequestBuilder,
 {
     let mut attempt: u32 = 0;
     loop {
+        hold.wait().await;
         note_send();
         let retry = match build().send().await {
             Ok(response) => {
                 note_server_time(&response);
+                // A policy without retries wants no waiting of any kind.
+                if policy.max_retries > 0
+                    && response.status() == StatusCode::TOO_MANY_REQUESTS
+                    && let Some(delay) = retry_after(&response)
+                {
+                    hold.extend(delay.min(policy.max_retry_after));
+                    if attempt < policy.max_retries {
+                        attempt += 1;
+                        continue;
+                    }
+                }
                 if attempt < policy.max_retries && is_retryable_status(response.status(), replay) {
                     let delay = retry_after(&response)
                         .map(|delay| delay.min(policy.max_retry_after))
@@ -1055,6 +1101,72 @@ where
                 attempt += 1;
             }
             (_, err) => return Err(err.into()),
+        }
+    }
+}
+
+/// The route of every request to block storage: one host, one limit.
+const STORAGE_ROUTE: &str = "storage";
+
+/// After a hold ends, the requests that waited are spread over this long, or a
+/// tenth of the hold if that is less.
+const HOLD_SPREAD: Duration = Duration::from_secs(1);
+
+/// The routes with a [`Hold`], by method and [`endpoint`]. Proton limits routes
+/// apart from each other, so a limit on thumbnails must not stop a download.
+#[derive(Default)]
+struct Holds(std::sync::Mutex<std::collections::HashMap<String, Hold>>);
+
+impl Holds {
+    fn route(&self, route: &str) -> Hold {
+        let mut holds = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hold) = holds.get(route) {
+            return hold.clone();
+        }
+        let hold = Hold::default();
+        holds.insert(route.to_owned(), hold.clone());
+        hold
+    }
+}
+
+/// When the requests of one route may go out again.
+///
+/// A 429 with `Retry-After` used to stop only the request it answered. The other
+/// requests in flight each ran into the same limit, spent their own retries on
+/// it, and came back at the same moment. Now the first answer holds them all.
+#[derive(Clone, Default)]
+struct Hold(Arc<std::sync::Mutex<Option<HoldUntil>>>);
+
+#[derive(Clone, Copy)]
+struct HoldUntil {
+    end: tokio::time::Instant,
+    spread: Duration,
+}
+
+impl Hold {
+    /// Hold the route for `delay` from now, never shorter than it already is.
+    fn extend(&self, delay: Duration) {
+        let end = tokio::time::Instant::now() + delay;
+        let mut until = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if until.is_none_or(|until| until.end < end) {
+            *until = Some(HoldUntil {
+                end,
+                spread: HOLD_SPREAD.min(delay / 10),
+            });
+        }
+    }
+
+    /// Wait until the route is open. A hold extended meanwhile is waited out
+    /// too.
+    async fn wait(&self) {
+        loop {
+            let until = *self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(until) = until.filter(|until| until.end > tokio::time::Instant::now()) else {
+                return;
+            };
+            let spread = until.spread.as_millis() as u64;
+            let extra = Duration::from_millis(rand::rng().random_range(0..=spread));
+            tokio::time::sleep_until(until.end + extra).await;
         }
     }
 }
@@ -1567,6 +1679,79 @@ cPkUR/oysNh2DMRe+EXPKJkL
         server.abort();
     }
 
+    /// A 429 on one route holds the other requests of that route until the time
+    /// is up, and no request of another route.
+    #[tokio::test]
+    async fn a_rate_limit_holds_every_request_of_its_route() {
+        use std::time::Instant;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, Instant)>::new()));
+        let log = seen.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let line = request.lines().next().unwrap_or_default().to_owned();
+                let first = {
+                    let mut log = log.lock().unwrap();
+                    log.push((line, Instant::now()));
+                    log.len() == 1
+                };
+                let (status, extra, body) = if first {
+                    (
+                        "429 Too Many Requests",
+                        "Retry-After: 1\r\n",
+                        r#"{"Code":429}"#,
+                    )
+                } else {
+                    ("200 OK", "", r#"{"Code":1000}"#)
+                };
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(answer.as_bytes()).await.unwrap();
+                sock.flush().await.unwrap();
+            }
+        });
+        let client = refresh_client(addr, RetryPolicy::default());
+
+        let limited = tokio::spawn({
+            let client = client.clone();
+            async move { client.get::<ApiResponse>("thumbnails").await }
+        });
+        while seen.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let start = seen.lock().unwrap()[0].1;
+        let waiting: Vec<_> = (0..5)
+            .map(|_| {
+                let client = client.clone();
+                tokio::spawn(async move { client.get::<ApiResponse>("thumbnails").await })
+            })
+            .collect();
+        client.get::<ApiResponse>("other").await.unwrap();
+        assert!(start.elapsed() < Duration::from_millis(900), "held too");
+
+        limited.await.unwrap().unwrap();
+        for request in waiting {
+            request.await.unwrap().unwrap();
+        }
+        server.abort();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 8, "one retry, five that waited: {seen:?}");
+        for (line, at) in &seen[1..] {
+            let early = at.duration_since(start) < Duration::from_millis(1000);
+            assert_eq!(early, line.contains("other"), "{line}");
+        }
+    }
+
     /// A test server that answers `auth/v4/refresh` with `refresh` after
     /// `delay`, 401s the first `needs-refresh` and answers everything else with
     /// success. Returns its address and how many refreshes it was asked for.
@@ -1887,9 +2072,13 @@ cPkUR/oysNh2DMRe+EXPKJkL
 /// can group requests by endpoint without carrying volume, share or link ids.
 fn endpoint(path: &str) -> String {
     let path = path.split('?').next().unwrap_or(path);
+    let mut after_urls = false;
     path.split('/')
         .map(|segment| {
-            let id_like = segment.len() >= 16
+            // A public link's token is half of what opens the link, and need
+            // not look like an id.
+            let id_like = std::mem::replace(&mut after_urls, segment == "urls")
+                || segment.len() >= 16
                 || segment.contains('=')
                 || (segment.chars().any(|c| c.is_ascii_digit())
                     && segment.chars().any(|c| c.is_ascii_alphabetic())
@@ -1914,5 +2103,6 @@ mod endpoint_tests {
         );
         assert_eq!(endpoint("drive/shares/my-files"), "drive/shares/my-files");
         assert_eq!(endpoint("core/v4/addresses"), "core/v4/addresses");
+        assert_eq!(endpoint("urls/ABCDEFGHIJ/security"), "urls/{id}/security");
     }
 }

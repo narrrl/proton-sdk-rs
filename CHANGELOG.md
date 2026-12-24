@@ -9,6 +9,24 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+### Added
+
+- **External invitations are converted once the invitee joins Proton.**
+  `convert_external_invitations(node)` checks who signed each invitation, then invites
+  the new account, or revokes an invitation that nobody allowed to share had made.
+  `EventManager` does this on its own. Anyone else who polls gets
+  `DriveEvent::ExternalInvitationsConvertible` and has to call it.
+- **Account events.** `enumerate_account_events` reports `SharedWithMeUpdated` when
+  something was shared with the account or taken back.
+- **Size, length and orientation of photos and videos**: `PhotoProperties::media`, and
+  `PhotoUploadMetadata::media` for uploads.
+- `resend_invitation_email`, `resend_external_invitation_email` and
+  `update_external_invitation_role`.
+- `report_abuse` for shared items, and `check_hashes` on a public link, which asks Proton
+  whether files are known malware.
+- `AccountClient::fetch_public_keys` asks the server past the cache, and tells an address
+  without a Proton account from a request that failed.
+
 ### Changed
 
 - **Uploads keep their upload window full.** A block starts as soon as an earlier
@@ -23,6 +41,23 @@ This file starts after 0.9.2; earlier changes are in the git history.
   a thumbnail batch.
 - **One request per author.** Keys unlocked side by side share the lookup of an
   author's public keys.
+- **A rate limit holds every request of its route.** A 429 with `Retry-After` used to stop
+  only the request it answered; the others ran into the same limit one by one.
+
+### Fixed
+
+- **Lost access to a volume is reported as `ScopeAccessLost`.** It was an ordinary error, so
+  a poller tried again forever. `EventManager::run` now ends.
+- **A failed key lookup is no longer remembered as "no keys".** Inviting a Proton user after
+  one could send an invitation for people without an account.
+- **Only a registered invitee counts as registered.** `ExternalInvitationState` took deleted
+  and unknown states for it, too.
+
+### Breaking
+
+- `DriveEvent` has the new variant `ExternalInvitationsConvertible`.
+- `PhotoProperties` and `PhotoUploadMetadata` have the new field `media`.
+- `EventManager::run` returns once access to its volume is lost.
 
 ## [0.18.1] — 2026-12-24
 
