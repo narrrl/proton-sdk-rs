@@ -87,6 +87,27 @@ fn upload_file_from_is_spawnable(
     })
 }
 
+/// `upload_file_sealed` inside a spawned task.
+fn upload_file_sealed_is_spawnable(
+    client: ProtonDriveClient,
+    parent: NodeUid,
+) -> JoinHandle<proton_sdk::error::Result<proton_drive_rs::SealedUpload>> {
+    tokio::spawn(async move {
+        client
+            .upload_file_sealed(
+                &parent,
+                "spawned.bin",
+                "application/octet-stream",
+                std::io::empty(),
+                0,
+                Vec::new(),
+                None,
+                false,
+            )
+            .await
+    })
+}
+
 /// `upload_new_revision_from` inside a spawned task.
 fn upload_new_revision_from_is_spawnable(
     client: ProtonDriveClient,
