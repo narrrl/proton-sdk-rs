@@ -21,6 +21,8 @@ This file starts after 0.9.2; earlier changes are in the git history.
 - **Listings and thumbnail batches unlock keys side by side**, up to 8 at once: the
   parent keys of nodes from different folders, and the content keys of the files in
   a thumbnail batch.
+- **One request per author.** Keys unlocked side by side share the lookup of an
+  author's public keys.
 
 ## [0.18.1] — 2026-12-24
 
