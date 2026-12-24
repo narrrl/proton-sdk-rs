@@ -9,6 +9,8 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+## [0.18.1] — 2026-12-24
+
 ### Added
 
 - **`upload_file_sealed`** uploads a new file as `upload_file_from` does, and also
