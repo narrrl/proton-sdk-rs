@@ -1,10 +1,7 @@
 //! The Photos timeline: nodes, duplicates and tags.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use futures::stream;
 use proton_sdk::error::{ProtonError, Result};
 use proton_sdk::ids::{LinkId, NodeUid, VolumeId};
@@ -12,13 +9,11 @@ use proton_sdk::telemetry::TelemetryExt;
 use sha1::Sha1;
 use sha2::Digest;
 
-use super::download::verify_manifest;
 use super::nodes::NodeDetail;
 use super::trash::group_by_volume;
 use super::{MAX_BATCH_COUNT, ProtonDriveClient, hmac_sha256};
-use crate::crypto::decrypt_link_blocking;
 use crate::dtos::{
-    FindPhotoDuplicatesRequest, FindPhotoDuplicatesResponse, PhotoTagsRequest, ThumbnailDto,
+    FindPhotoDuplicatesRequest, FindPhotoDuplicatesResponse, PhotoTagsRequest,
     TimelinePhotoListResponse,
 };
 use crate::node::Node;
@@ -26,7 +21,6 @@ use crate::photos::{
     PhotoDuplicateMatch, PhotoDuplicateMatchType, PhotoDuplicateQuery, PhotoDuplicateResult,
     PhotoTag, PhotoTagsUpdate, PhotosTimelineItem,
 };
-use crate::revision::BlockTargets;
 
 /// Photos returned per timeline page (C# `PhotosNodeOperations.TimelinePageSize`).
 const TIMELINE_PAGE_SIZE: usize = 500;
@@ -673,65 +667,7 @@ impl ProtonDriveClient {
         uid: &NodeUid,
         output: &mut W,
     ) -> Result<()> {
-        let details = self
-            .get_link_details_ctx(&uid.volume_id, std::slice::from_ref(&uid.link_id), true)
-            .await?;
-        let detail = details
-            .links
-            .into_iter()
-            .next()
-            .ok_or_else(|| ProtonError::invalid_operation(format!("photo {uid} not found")))?;
-        let link = detail.link;
-        let file = detail
-            .file
-            .or(detail.photo.map(|photo| photo.file))
-            .ok_or_else(|| ProtonError::invalid_operation(format!("node {uid} is not a file")))?;
-
-        let content_key_packet_b64 = file.content_key_packet.ok_or_else(|| {
-            ProtonError::invalid_operation("photo is missing its content key packet")
-        })?;
-        let content_key_packet = BASE64.decode(content_key_packet_b64.trim()).map_err(|e| {
-            ProtonError::invalid_operation(format!("decode content key packet: {e}"))
-        })?;
-        let revision_id = file
-            .active_revision
-            .map(|r| r.id)
-            .ok_or_else(|| ProtonError::invalid_operation("photo has no active revision"))?;
-
-        let parent_key = self
-            .resolve_parent_key_ctx(&uid.volume_id, &link, true)
-            .await?;
-        let node_key = decrypt_link_blocking(&parent_key, &link).await?.node_key;
-        let content_key = node_key.decrypt_content_key(&content_key_packet)?;
-
-        let (revision, blocks) = self
-            .fetch_revision_blocks(&uid.volume_id, &uid.link_id, &revision_id)
-            .await?;
-
-        let mut manifest = Vec::new();
-        let mut thumbnails: Vec<&ThumbnailDto> = revision.thumbnails.iter().collect();
-        thumbnails.sort_by_key(|t| t.thumbnail_type);
-        for thumb in thumbnails {
-            if let Some(hash_b64) = &thumb.hash_digest {
-                let digest = BASE64.decode(hash_b64.trim()).map_err(|e| {
-                    ProtonError::invalid_operation(format!("decode thumbnail digest: {e}"))
-                })?;
-                manifest.extend_from_slice(&digest);
-            }
-        }
-
-        let block_count = blocks.len();
-        let targets = Arc::new(BlockTargets::new(
-            self.revision_transport(),
-            uid.clone(),
-            revision_id.clone(),
-            blocks,
-            block_count,
-        ));
-        self.write_content_blocks(targets, block_count, &content_key, &mut manifest, output)
-            .await?;
-
-        verify_manifest(&self.account, &revision, &node_key, &manifest).await;
+        self.download_whole(uid, None, true, output).await?;
         Ok(())
     }
 }

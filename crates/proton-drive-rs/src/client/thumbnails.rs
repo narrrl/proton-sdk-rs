@@ -10,7 +10,10 @@ use proton_sdk::crypto::ContentKey;
 use proton_sdk::error::{ProtonError, Result};
 use proton_sdk::ids::{LinkId, NodeUid, VolumeId};
 
-use super::{MAX_BATCH_COUNT, MAX_CONCURRENT_DETAIL_FETCHES, ProtonDriveClient, ThumbnailTargets};
+use super::{
+    MAX_BATCH_COUNT, MAX_CONCURRENT_DETAIL_FETCHES, MAX_CONCURRENT_NODE_BUILDS, ProtonDriveClient,
+    ThumbnailTargets,
+};
 use crate::crypto::decrypt_link_blocking;
 use crate::dtos::{
     LinkDetailsDto, RevisionThumbnailListRequest, RevisionThumbnailListResponse,
@@ -219,10 +222,20 @@ impl ProtonDriveClient {
         // revision id -> (file uid, content key)
         let mut targets: HashMap<String, (NodeUid, ContentKey)> = HashMap::new();
         let mut listed: HashSet<LinkId> = HashSet::with_capacity(link_ids.len());
+        // Each file's key takes an unlock, so they are spread over the cores.
+        // Files in one folder share its key: the first load serves them all.
+        let mut unlocking = Vec::with_capacity(details.links.len());
         for detail in details.links {
             let uid = uid_of(&detail.link.id);
             listed.insert(detail.link.id.clone());
-            match self.file_content_key(&uid, detail, for_photos).await {
+            unlocking.push(async move {
+                let key = self.file_content_key(&uid, detail, for_photos).await;
+                (uid, key)
+            });
+        }
+        let mut unlocked = stream::iter(unlocking).buffer_unordered(MAX_CONCURRENT_NODE_BUILDS);
+        while let Some((uid, key)) = unlocked.next().await {
+            match key {
                 Ok((revision_id, content_key, _)) => {
                     targets.insert(revision_id, (uid, content_key));
                 }

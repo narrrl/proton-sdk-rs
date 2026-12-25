@@ -88,8 +88,8 @@ const MAX_CONCURRENT_NODE_BUILDS: usize = 8;
 /// memory directly).
 ///
 /// Sized a little above one file's pipeline (an upload holds up to
-/// `MAX_BUFFERED_UPLOAD_BLOCKS + MAX_CONCURRENT_BLOCK_UPLOADS + 1` permits) so a
-/// lone transfer still saturates it and a second one is not starved.
+/// 14 permits, see `MAX_CONCURRENT_BLOCK_ENCRYPTS`) so a lone transfer still
+/// saturates it and a second one is not starved.
 pub(crate) const DEFAULT_MAX_INFLIGHT_BLOCKS: usize = 16;
 
 /// Where Proton serves public links: `{base}/urls/{token}#{password}`.

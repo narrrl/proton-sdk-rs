@@ -1,10 +1,11 @@
 //! Resolving the keys that open a node: its ancestors, shares and addresses.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use futures::stream::{self, StreamExt};
 use proton_sdk::crypto::{
     PrivateKey, SHARING_INVITER_CONTEXT, VerificationKeyRing, VerificationStatus,
     verify_detached_with_context,
@@ -17,6 +18,9 @@ use super::{MAX_BATCH_COUNT, ProtonDriveClient, hmac_sha256};
 use crate::crypto::{decrypt_link_blocking, decrypt_share_key};
 use crate::dtos::{LinkDetailsDto, LinkDto, ShareMembershipSummaryDto, ShareResponse};
 use crate::sharing::ShareMembership;
+
+/// Distinct parent keys of one batch resolved at once, after the first.
+const MAX_CONCURRENT_PARENT_KEYS: usize = 8;
 
 /// The key a link is decrypted with, named by where it comes from.
 ///
@@ -475,9 +479,11 @@ impl ProtonDriveClient {
 /// [`ParentKeyId`], in link order. Look a link's key up with
 /// [`ParentKeyId::of`].
 ///
-/// Serial on purpose: siblings share a parent, and resolving concurrently would
-/// walk and decrypt the same ancestor chain many times over. A key that fails to
-/// resolve is logged and left out, so only the links that need it are skipped.
+/// The first parent is resolved alone: parents usually share ancestors, and its
+/// walk leaves their keys in the cache for the others. The rest then run
+/// [`MAX_CONCURRENT_PARENT_KEYS`] at a time, because each one that is not cached
+/// is a round trip of its own. A key that fails to resolve is logged and left
+/// out, so only the links that need it are skipped.
 ///
 /// Takes the batch as a slice rather than an iterator of links: a `map` closure
 /// projecting each link, held across the awaits, gives the future a
@@ -491,19 +497,35 @@ where
     F: FnMut(&'a LinkDto) -> Fut,
     Fut: Future<Output = Result<K>>,
 {
-    let mut keys = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut pending = Vec::new();
     for details in links {
         let link = &details.link;
         let id = ParentKeyId::of(link);
-        if keys.contains_key(&id) {
-            continue;
+        if seen.insert(id.clone()) {
+            let resolving = resolve(link);
+            pending.push(async move { (id, &link.id, resolving.await) });
         }
-        match resolve(link).await {
+    }
+
+    let mut pending = pending.into_iter();
+    let mut resolved = Vec::with_capacity(seen.len());
+    if let Some(first) = pending.next() {
+        resolved.push(first.await);
+    }
+    let mut rest = stream::iter(pending).buffer_unordered(MAX_CONCURRENT_PARENT_KEYS);
+    while let Some(outcome) = rest.next().await {
+        resolved.push(outcome);
+    }
+
+    let mut keys = HashMap::with_capacity(resolved.len());
+    for (id, link_id, outcome) in resolved {
+        match outcome {
             Ok(key) => {
                 keys.insert(id, key);
             }
             Err(e) => {
-                tracing::warn!(link_id = %link.id, error = %e, "skipping node: parent key unavailable");
+                tracing::warn!(%link_id, error = %e, "skipping node: parent key unavailable");
             }
         }
     }
@@ -644,6 +666,36 @@ mod tests {
         assert_eq!(key_for(&keys, &links[1]), Some("node-key:p"));
         assert_eq!(key_for(&keys, &links[2]), Some("node-key:q"));
         assert_eq!(key_for(&keys, &links[3]), Some("node-key:p"));
+    }
+
+    /// Every parent after the first waits for another one here, so this only
+    /// ends if they are resolved side by side.
+    #[tokio::test]
+    async fn parent_keys_after_the_first_resolve_side_by_side() {
+        let links = [
+            key_test_link("a", Some("p")),
+            key_test_link("b", Some("q")),
+            key_test_link("c", Some("r")),
+        ];
+        let meet = tokio::sync::Barrier::new(2);
+        let alone = std::cell::Cell::new(true);
+        let resolving = resolve_parent_keys(&links, |link: &LinkDto| {
+            let (meet, alone, first) = (&meet, &alone, link.id.as_str() == "a");
+            async move {
+                if first {
+                    tokio::task::yield_now().await;
+                    assert!(alone.get(), "the first parent is resolved alone");
+                } else {
+                    alone.set(false);
+                    meet.wait().await;
+                }
+                Ok(())
+            }
+        });
+        let keys = tokio::time::timeout(std::time::Duration::from_secs(5), resolving)
+            .await
+            .expect("resolved one after the other");
+        assert_eq!(keys.len(), 3);
     }
 
     #[tokio::test]

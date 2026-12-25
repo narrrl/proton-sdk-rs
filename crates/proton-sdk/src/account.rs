@@ -87,7 +87,12 @@ struct Inner {
     http: ApiHttpClient,
     mailbox_password: Zeroizing<Vec<u8>>,
     cache: Mutex<Cache>,
+    /// email → its key lookup in flight, so that keys unlocked side by side ask
+    /// for one author once.
+    key_lookups: std::sync::Mutex<HashMap<String, KeyLookup>>,
 }
+
+type KeyLookup = Arc<tokio::sync::OnceCell<Vec<PublicKey>>>;
 
 #[derive(Default)]
 struct Cache {
@@ -117,6 +122,7 @@ impl AccountClient {
             inner: Arc::new(Inner {
                 http: session.http().clone(),
                 mailbox_password: Zeroizing::new(mailbox_password.into()),
+                key_lookups: std::sync::Mutex::default(),
                 cache: Mutex::new(Cache::default()),
             }),
         }
@@ -140,6 +146,7 @@ impl AccountClient {
             inner: Arc::new(Inner {
                 http: session.http().clone(),
                 mailbox_password: Zeroizing::new(mailbox_password.into()),
+                key_lookups: std::sync::Mutex::default(),
                 cache: Mutex::new(Cache {
                     key_salts: Some(key_salts),
                     ..Cache::default()
@@ -162,6 +169,7 @@ impl AccountClient {
             inner: Arc::new(Inner {
                 http: session.http().clone(),
                 mailbox_password: Zeroizing::new(Vec::new()),
+                key_lookups: std::sync::Mutex::default(),
                 cache: Mutex::new(Cache {
                     key_passphrases: Some(key_passphrases),
                     ..Cache::default()
@@ -313,6 +321,31 @@ impl AccountClient {
             }
         }
 
+        let lookup = {
+            let mut lookups = self
+                .inner
+                .key_lookups
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            lookups.entry(email.to_owned()).or_default().clone()
+        };
+        let keys = lookup.get_or_init(|| self.look_up_public_keys(email)).await;
+        // Whoever comes later finds the answer in the cache.
+        let mut lookups = self
+            .inner
+            .key_lookups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if lookups
+            .get(email)
+            .is_some_and(|current| Arc::ptr_eq(current, &lookup))
+        {
+            lookups.remove(email);
+        }
+        keys.clone()
+    }
+
+    async fn look_up_public_keys(&self, email: &str) -> Vec<PublicKey> {
         let path = format!(
             "core/v4/keys/all?InternalOnly=1&Email={}",
             encode_query_component(email)
@@ -606,6 +639,17 @@ mod tests {
         // No salts were given and the base URL is unreachable from a test, so
         // anything but the seeded map would fail here.
         assert_eq!(client.key_passphrases().await.unwrap(), passphrases);
+    }
+
+    #[tokio::test]
+    async fn one_author_is_looked_up_once_by_everyone_who_asks() {
+        let (session, served) =
+            session_serving(r#"{"Code":1000,"Address":{"Keys":[]}}"#.to_owned()).await;
+        let client = AccountClient::new(&session, b"password".to_vec());
+        let asked = (0..8).map(|_| client.public_keys("a@b.c"));
+        futures::future::join_all(asked).await;
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(client.inner.key_lookups.lock().unwrap().is_empty());
     }
 
     /// A session pointed at a loopback server that answers every request with
