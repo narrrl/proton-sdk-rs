@@ -9,6 +9,8 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+## [0.19.0] — 2026-12-25
+
 ### Added
 
 - **External invitations are converted once the invitee joins Proton.**
