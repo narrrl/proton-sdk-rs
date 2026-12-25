@@ -16,7 +16,7 @@ use proton_sdk::telemetry::TelemetryExt;
 
 use super::{ProtonDriveClient, with_head_start};
 use crate::crypto::{decrypt_extended_attributes_verified, decrypt_link_blocking};
-use crate::dtos::{BlockDto, RevisionDto, ThumbnailDto};
+use crate::dtos::{BlockDto, DecryptedCommonExtendedAttributes, RevisionDto, ThumbnailDto};
 use crate::revision::{
     BlockTargets, MAX_CONCURRENT_BLOCK_DOWNLOADS, RevisionReader, digest_and_decrypt_block_blocking,
 };
@@ -29,6 +29,16 @@ struct ResolvedRevision {
     content_key: ContentKey,
     revision: RevisionDto,
     blocks: Vec<BlockDto>,
+}
+
+/// How much of a revision's block table to fetch up front.
+#[derive(Clone, Copy)]
+enum Blocks {
+    /// All of it, for a download of the whole file.
+    All,
+    /// The first page, for a reader: see
+    /// [`RevisionTransport::reader_blocks`](crate::transport::RevisionTransport::reader_blocks).
+    FirstPage,
 }
 
 impl ProtonDriveClient {
@@ -81,7 +91,9 @@ impl ProtonDriveClient {
             content_key,
             revision,
             blocks,
-        } = self.resolve_revision(uid, revision_id, for_photos).await?;
+        } = self
+            .resolve_revision(uid, revision_id, for_photos, Blocks::All)
+            .await?;
 
         // Manifest: thumbnail digests (ordered by type) then block digests in order.
         let mut manifest = Vec::new();
@@ -152,12 +164,23 @@ impl ProtonDriveClient {
             content_key,
             revision,
             blocks,
-        } = self.resolve_revision(uid, revision_id, false).await?;
-        timer.attr("block_count", blocks.len());
-
-        let block_sizes = self
-            .resolve_block_sizes(&node_key, &revision, blocks.len())
+        } = self
+            .resolve_revision(uid, revision_id, false, Blocks::FirstPage)
             .await?;
+        let common = self.revision_attributes(&node_key, &revision).await;
+        let (blocks, block_count) = self
+            .revision_transport()
+            .reader_blocks(
+                &uid.volume_id,
+                &uid.link_id,
+                &revision_id,
+                blocks,
+                common.as_ref(),
+            )
+            .await?;
+        timer.attr("block_count", block_count);
+
+        let block_sizes = rank_block_sizes(common.as_ref(), &revision.id, block_count)?;
 
         timer.success();
         Ok(RevisionReader::new(
@@ -170,13 +193,14 @@ impl ProtonDriveClient {
         ))
     }
 
-    /// Resolve what reading a revision needs: its keys and its block table.
-    /// `revision_id` names the revision, or `None` the file's active one.
+    /// Resolve what reading a revision needs: its keys and its block table, or
+    /// the first page of it. `revision_id` names the revision, or `None` the file's active one.
     async fn resolve_revision(
         &self,
         uid: &NodeUid,
         revision_id: Option<&str>,
         for_photos: bool,
+        wanted: Blocks,
     ) -> Result<ResolvedRevision> {
         // The block table and the link details are a round trip each, and the
         // table needs only the revision id. That is known when the caller names
@@ -192,10 +216,7 @@ impl ProtonDriveClient {
                 for_photos,
             ),
             expected,
-            |id| async move {
-                self.fetch_revision_blocks(&uid.volume_id, &uid.link_id, &id)
-                    .await
-            },
+            |id| async move { self.revision_blocks(uid, &id, wanted).await },
         )
         .await?;
         let detail = details
@@ -234,10 +255,7 @@ impl ProtonDriveClient {
         // fetched for another one is dropped.
         let (revision, blocks) = match early {
             Some((id, table)) if id == revision_id => table,
-            _ => {
-                self.fetch_revision_blocks(&uid.volume_id, &uid.link_id, &revision_id)
-                    .await?
-            }
+            _ => self.revision_blocks(uid, &revision_id, wanted).await?,
         };
 
         Ok(ResolvedRevision {
@@ -247,6 +265,28 @@ impl ProtonDriveClient {
             revision,
             blocks,
         })
+    }
+
+    async fn revision_blocks(
+        &self,
+        uid: &NodeUid,
+        revision_id: &str,
+        wanted: Blocks,
+    ) -> Result<(RevisionDto, Vec<BlockDto>)> {
+        match wanted {
+            Blocks::All => {
+                self.fetch_revision_blocks(&uid.volume_id, &uid.link_id, revision_id)
+                    .await
+            }
+            Blocks::FirstPage => {
+                let mut revision = self
+                    .revision_transport()
+                    .block_page(&uid.volume_id, &uid.link_id, revision_id, 0)
+                    .await?;
+                let blocks = std::mem::take(&mut revision.blocks);
+                Ok((revision, blocks))
+            }
+        }
     }
 
     /// Download and decrypt only the plaintext byte range `[offset, offset + length)`
@@ -335,20 +375,19 @@ impl ProtonDriveClient {
             .node_key)
     }
 
-    /// Plaintext size of each content block, in block order.
+    /// The revision's extended attributes, which say how its plaintext divides
+    /// into blocks.
     ///
-    /// Decrypts the revision's extended attributes — *verified*, which is what
-    /// needs an account client and is therefore why this lives here rather than
-    /// in `transport` — and hands them to
-    /// [`rank_block_sizes`](crate::transport::rank_block_sizes), which owns the
-    /// ranking rules and the refusal.
-    async fn resolve_block_sizes(
+    /// *Verified*, which is what needs an account client and is therefore why
+    /// this lives here rather than in `transport`, where
+    /// [`rank_block_sizes`](crate::transport::rank_block_sizes) owns the rules
+    /// of what to make of them.
+    async fn revision_attributes(
         &self,
         node_key: &PrivateKey,
         revision: &RevisionDto,
-        block_count: usize,
-    ) -> Result<Vec<u64>> {
-        let common = match &revision.extended_attributes {
+    ) -> Option<DecryptedCommonExtendedAttributes> {
+        match &revision.extended_attributes {
             Some(xattr) => match decrypt_extended_attributes_verified(
                 &self.account,
                 node_key,
@@ -368,9 +407,7 @@ impl ProtonDriveClient {
                 }
             },
             None => None,
-        };
-
-        rank_block_sizes(common.as_ref(), &revision.id, block_count)
+        }
     }
 
     /// Fetch every block of a revision (paginated), returning the revision

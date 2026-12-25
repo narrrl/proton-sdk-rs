@@ -299,6 +299,8 @@ impl ProtonDriveClient {
             .buffered(MAX_CONCURRENT_DETAIL_FETCHES);
 
             while let Some(details) = fetches.try_next().await? {
+                self.load_parent_keys(&volume_id, &details.links, false)
+                    .await;
                 let parent_keys = resolve_parent_keys(&details.links, |link| {
                     self.resolve_parent_key(&volume_id, link)
                 })

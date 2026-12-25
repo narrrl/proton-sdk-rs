@@ -39,6 +39,9 @@ use crate::dtos::{BlockDto, DecryptedCommonExtendedAttributes, RevisionDto, Revi
 /// Content blocks are 4 MiB of plaintext each (C# `RevisionWriter.DefaultBlockSize`).
 pub(crate) const DEFAULT_BLOCK_SIZE: usize = 1 << 22;
 
+/// Blocks in one page of a revision's block table.
+pub(crate) const BLOCK_PAGE_SIZE: usize = 50;
+
 /// The live session a revision read issues its authenticated calls through, and
 /// how to replace it when it dies.
 ///
@@ -145,6 +148,85 @@ impl RevisionTransport {
         }
     }
 
+    /// One page of a revision's block table, counted from 0, with the
+    /// revision's metadata. The blocks are in order and none is missing between
+    /// them, but a page past the end is empty.
+    pub(crate) async fn block_page(
+        &self,
+        volume_id: &VolumeId,
+        link_id: &LinkId,
+        revision_id: &str,
+        page: usize,
+    ) -> Result<RevisionDto> {
+        let first = page * BLOCK_PAGE_SIZE + 1;
+        let path = format!(
+            "v2/volumes/{volume_id}/files/{link_id}/revisions/{revision_id}?FromBlockIndex={first}&PageSize={BLOCK_PAGE_SIZE}&NoBlockUrls=0"
+        );
+        let mut revision = self.get::<RevisionResponse>(&path).await?.revision;
+        revision.blocks.sort_by_key(|block| block.index);
+        check_contiguous(&revision.blocks, first)?;
+        Ok(revision)
+    }
+
+    /// The block table to open a revision for reading with, given its first
+    /// page, and how many blocks the revision has.
+    ///
+    /// A reader wants the first bytes soon and often only a part of the file,
+    /// while the whole table of a 40 GB file is 200 pages. `common` usually says
+    /// how many blocks there are, so only the last page is fetched as well, to
+    /// check that number: a wrong one would misplace every block. The pages
+    /// between are left out, and [`BlockTargets`](crate::revision::BlockTargets)
+    /// loads each when it is first read. Without a number that holds, the table
+    /// is fetched whole.
+    pub(crate) async fn reader_blocks(
+        &self,
+        volume_id: &VolumeId,
+        link_id: &LinkId,
+        revision_id: &str,
+        mut first_page: Vec<BlockDto>,
+        common: Option<&DecryptedCommonExtendedAttributes>,
+    ) -> Result<(Vec<BlockDto>, usize)> {
+        if first_page.len() < BLOCK_PAGE_SIZE {
+            let count = first_page.len();
+            return Ok((first_page, count));
+        }
+        if let Some(count) = common
+            .and_then(recorded_block_count)
+            .filter(|&count| count >= BLOCK_PAGE_SIZE)
+        {
+            let page = |page| self.block_page(volume_id, link_id, revision_id, page);
+            let last = (count - 1) / BLOCK_PAGE_SIZE;
+            let in_last = count - last * BLOCK_PAGE_SIZE;
+            let checked = if last == 0 {
+                page(1).await?.blocks.is_empty()
+            } else {
+                // Only a full last page can have another one after it.
+                let (blocks, after) = futures::try_join!(page(last), async {
+                    match in_last {
+                        BLOCK_PAGE_SIZE => Ok(page(last + 1).await?.blocks.len()),
+                        _ => Ok(0),
+                    }
+                })?;
+                let checked = blocks.blocks.len() == in_last && after == 0;
+                if checked {
+                    first_page.extend(blocks.blocks);
+                }
+                checked
+            };
+            if checked {
+                return Ok((first_page, count));
+            }
+            tracing::debug!(
+                revision_id,
+                count,
+                "the recorded block sizes do not match the block table"
+            );
+        }
+        let (_, blocks) = self.list_blocks(volume_id, link_id, revision_id).await?;
+        let count = blocks.len();
+        Ok((blocks, count))
+    }
+
     /// The revision's metadata and its full, ordered block table.
     ///
     /// Pages after the first are fetched several at a time rather than one per
@@ -164,27 +246,20 @@ impl RevisionTransport {
         link_id: &LinkId,
         revision_id: &str,
     ) -> Result<(RevisionDto, Vec<BlockDto>)> {
-        const PAGE_SIZE: i32 = 50;
         const MAX_PAGE_WINDOW: usize = 6;
 
-        let page = |page_index: i32| {
-            let from_index = page_index * PAGE_SIZE + 1;
-            let path = format!(
-                "v2/volumes/{volume_id}/files/{link_id}/revisions/{revision_id}?FromBlockIndex={from_index}&PageSize={PAGE_SIZE}&NoBlockUrls=0"
-            );
-            async move { self.get::<RevisionResponse>(&path).await }
-        };
+        let page = |page: usize| self.block_page(volume_id, link_id, revision_id, page);
 
-        let mut first = page(0).await?.revision;
+        let mut first = page(0).await?;
         let mut blocks: Vec<BlockDto> = std::mem::take(&mut first.blocks);
-        let mut complete = blocks.len() < PAGE_SIZE as usize;
+        let mut complete = blocks.len() < BLOCK_PAGE_SIZE;
         let metadata = first;
 
-        let mut next_page: i32 = 1;
+        let mut next_page = 1;
         let mut window: usize = 2;
         while !complete {
-            let batch: Vec<i32> = (next_page..next_page + window as i32).collect();
-            next_page += window as i32;
+            let batch: Vec<usize> = (next_page..next_page + window).collect();
+            next_page += window;
 
             let mut responses = stream::iter(batch.into_iter().map(page)).buffered(window);
             window = (window * 2).min(MAX_PAGE_WINDOW);
@@ -194,23 +269,39 @@ impl RevisionTransport {
                     // it is past the end of the block table.
                     continue;
                 }
-                let page_blocks = response.revision.blocks;
-                complete = page_blocks.len() < PAGE_SIZE as usize;
+                let page_blocks = response.blocks;
+                complete = page_blocks.len() < BLOCK_PAGE_SIZE;
                 blocks.extend(page_blocks);
-            }
-        }
-
-        blocks.sort_by_key(|b| b.index);
-        for (offset, block) in blocks.iter().enumerate() {
-            if block.index != offset as i32 + 1 {
-                return Err(ProtonError::invalid_operation(
-                    "file contents are incomplete (non-contiguous blocks)",
-                ));
             }
         }
 
         Ok((metadata, blocks))
     }
+}
+
+/// Fail unless `blocks` are numbered without a gap from `first` on.
+fn check_contiguous(blocks: &[BlockDto], first: usize) -> Result<()> {
+    let in_order = |(offset, block): (usize, &BlockDto)| {
+        usize::try_from(block.index).is_ok_and(|index| index == first + offset)
+    };
+    if blocks.iter().enumerate().all(in_order) {
+        return Ok(());
+    }
+    Err(ProtonError::invalid_operation(
+        "file contents are incomplete (non-contiguous blocks)",
+    ))
+}
+
+/// How many blocks a revision's extended attributes say it has, if they list a
+/// size for each and those agree with the total.
+fn recorded_block_count(common: &DecryptedCommonExtendedAttributes) -> Option<usize> {
+    let sizes = common.block_sizes.as_ref()?;
+    let total = sizes
+        .iter()
+        .try_fold(0_i64, |total, &size| total.checked_add(size))?;
+    let consistent =
+        sizes.iter().all(|&size| size > 0) && common.size.is_none_or(|size| size == total);
+    consistent.then_some(sizes.len())
 }
 
 /// Whether a failure means the *session* is gone.

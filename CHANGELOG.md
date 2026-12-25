@@ -26,9 +26,23 @@ This file starts after 0.9.2; earlier changes are in the git history.
   whether files are known malware.
 - `AccountClient::fetch_public_keys` asks the server past the cache, and tells an address
   without a Proton account from a request that failed.
+- **`enumerate_thumbnails_with`** hands over each thumbnail of a batch as it arrives, for
+  Drive and Photos. `FileThumbnail::missing` tells a file without a thumbnail from a
+  request that failed. A server without the batch endpoint is asked file by file.
 
 ### Changed
 
+- **Opening a large file lists its first and its last page of blocks**, not all of them. The
+  other pages, 50 blocks (200 MB) each, are listed when they are read, and an expired
+  address lists its own page again. A 40 GB file took about 200 requests before the first
+  byte. Files whose attributes do not fit the block table are still listed whole.
+- **Thumbnails, revision attributes and the content key of a file cost one page** of the
+  block table, not the whole table.
+- **Nodes from many folders cost requests by depth, not by folder.** Missing parent folders
+  are fetched together, one level at a time.
+- **Node keys for AEAD files open about 1,000 times faster.** They were locked with Argon2
+  over 64 MiB, about 160 ms for every reader; now the lock is the web client's. Their
+  passphrase is 32 random bytes, so a slow lock protects nothing.
 - **Uploads keep their upload window full.** A block starts as soon as an earlier
   one is stored, and the next upload targets are requested before they are needed.
   Until now one slow block held up the whole next batch.
@@ -49,14 +63,16 @@ This file starts after 0.9.2; earlier changes are in the git history.
 - **Lost access to a volume is reported as `ScopeAccessLost`.** It was an ordinary error, so
   a poller tried again forever. `EventManager::run` now ends.
 - **A failed key lookup is no longer remembered as "no keys".** Inviting a Proton user after
-  one could send an invitation for people without an account.
+  one could send an invitation for people without an account. Checking signatures waits a
+  minute before it asks again, so a listing does not ask once per file.
 - **Only a registered invitee counts as registered.** `ExternalInvitationState` took deleted
   and unknown states for it, too.
 
 ### Breaking
 
 - `DriveEvent` has the new variant `ExternalInvitationsConvertible`.
-- `PhotoProperties` and `PhotoUploadMetadata` have the new field `media`.
+- `PhotoProperties` and `PhotoUploadMetadata` have the new field `media`, and
+  `FileThumbnail` has `missing`.
 - `EventManager::run` returns once access to its volume is lost.
 
 ## [0.18.1] — 2026-12-24

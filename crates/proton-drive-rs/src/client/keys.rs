@@ -14,7 +14,10 @@ use proton_sdk::error::{ProtonError, Result};
 use proton_sdk::ids::{AddressId, AddressKeyId, LinkId, NodeUid, ShareId, VolumeId};
 
 use super::sharing::share_membership_from_dto;
-use super::{MAX_BATCH_COUNT, ProtonDriveClient, hmac_sha256};
+use super::{
+    MAX_BATCH_COUNT, MAX_CONCURRENT_DETAIL_FETCHES, MAX_CONCURRENT_NODE_BUILDS, ProtonDriveClient,
+    hmac_sha256,
+};
 use crate::crypto::{decrypt_link_blocking, decrypt_share_key};
 use crate::dtos::{LinkDetailsDto, LinkDto, ShareMembershipSummaryDto, ShareResponse};
 use crate::sharing::ShareMembership;
@@ -363,6 +366,154 @@ impl ProtonDriveClient {
         }
 
         Ok(key)
+    }
+
+    /// Unlock the folders that hold `links`, with as few requests as the tree is
+    /// deep, so that resolving their parent keys afterwards needs none.
+    ///
+    /// One by one, each folder not seen before takes a request of its own: a
+    /// search result of 150 files in 150 folders took 150. Here all of them are
+    /// asked for at once, then all of their parents, up to folders whose key is
+    /// known, and unlocked from the top down.
+    ///
+    /// Only a head start. What fails here is logged and left to
+    /// [`resolve_parent_key`](Self::resolve_parent_key), which has the error to
+    /// report.
+    pub(super) async fn load_parent_keys(
+        &self,
+        volume_id: &VolumeId,
+        links: &[LinkDetailsDto],
+        for_photos: bool,
+    ) {
+        let mut parents: HashSet<LinkId> = links
+            .iter()
+            .filter_map(|details| details.link.parent_id.clone())
+            .collect();
+        self.drop_unlocked(volume_id, &mut parents).await;
+        // The walk of a single folder needs no more requests than this.
+        if parents.len() < 2 {
+            return;
+        }
+        let folders = match self.locked_ancestry(volume_id, parents, for_photos).await {
+            Ok(folders) => folders,
+            Err(error) => {
+                tracing::debug!(%error, "loading parent folders together failed");
+                return;
+            }
+        };
+        self.unlock_folders(volume_id, folders, for_photos).await;
+    }
+
+    /// Leave only the folders whose key is not cached.
+    async fn drop_unlocked(&self, volume_id: &VolumeId, folders: &mut HashSet<LinkId>) {
+        let cache = self.cache.lock().await;
+        folders.retain(|id| {
+            let uid = NodeUid::new(volume_id.clone(), id.clone());
+            cache.folder_keys.peek(&uid).is_none()
+        });
+    }
+
+    /// The links of `folders` and of all their ancestors, up to those whose key
+    /// is cached.
+    async fn locked_ancestry(
+        &self,
+        volume_id: &VolumeId,
+        mut folders: HashSet<LinkId>,
+        for_photos: bool,
+    ) -> Result<Vec<LinkDto>> {
+        let mut asked: HashSet<LinkId> = HashSet::new();
+        let mut found: Vec<LinkDto> = Vec::new();
+        while !folders.is_empty() {
+            // The ancestors the entity cache can name go into the same request.
+            for id in folders.clone() {
+                folders.extend(self.cached_ancestor_run(volume_id, &id).await);
+            }
+            folders.retain(|id| asked.insert(id.clone()));
+            let wanted: Vec<LinkId> = folders.drain().collect();
+            let mut fetches = Vec::new();
+            for chunk in wanted.chunks(MAX_BATCH_COUNT) {
+                fetches.push(self.get_link_details_ctx(volume_id, chunk, for_photos));
+            }
+            let mut fetches = stream::iter(fetches).buffer_unordered(MAX_CONCURRENT_DETAIL_FETCHES);
+            while let Some(details) = fetches.next().await {
+                found.extend(details?.links.into_iter().map(|details| details.link));
+            }
+            folders = found
+                .iter()
+                .filter_map(|link| link.parent_id.clone())
+                .filter(|id| !asked.contains(id))
+                .collect();
+            self.drop_unlocked(volume_id, &mut folders).await;
+        }
+        Ok(found)
+    }
+
+    /// Unlock `folders` and cache their keys, each once the key of its parent is
+    /// there.
+    async fn unlock_folders(
+        &self,
+        volume_id: &VolumeId,
+        mut folders: Vec<LinkDto>,
+        for_photos: bool,
+    ) {
+        // Kept here as well: the cache is bounded and may drop a key before the
+        // folders below it are unlocked.
+        let mut keys: HashMap<LinkId, PrivateKey> = HashMap::new();
+        while !folders.is_empty() {
+            let mut ready = Vec::new();
+            let mut waiting = Vec::new();
+            for folder in folders {
+                let key = match &folder.parent_id {
+                    None if for_photos => self.photos_root_share_key(volume_id, &folder.id).await,
+                    None => self.root_link_share_key(volume_id, &folder.id).await,
+                    Some(parent) => {
+                        let uid = NodeUid::new(volume_id.clone(), parent.clone());
+                        let known = match keys.get(parent) {
+                            Some(key) => Some(key.clone()),
+                            None => self.cache.lock().await.folder_keys.get(&uid).cloned(),
+                        };
+                        let Some(key) = known else {
+                            waiting.push(folder);
+                            continue;
+                        };
+                        Ok(key)
+                    }
+                };
+                match key {
+                    Ok(key) => ready.push((folder, key)),
+                    Err(error) => {
+                        tracing::debug!(link_id = %folder.id, %error, "no share key for a root");
+                    }
+                }
+            }
+            // The rest is below a folder that did not unlock.
+            if ready.is_empty() {
+                return;
+            }
+            let mut unlocking = Vec::with_capacity(ready.len());
+            for (folder, key) in ready {
+                unlocking.push(async move {
+                    let unlocked = decrypt_link_blocking(&key, &folder).await;
+                    (folder.id, unlocked)
+                });
+            }
+            let mut unlocking =
+                stream::iter(unlocking).buffer_unordered(MAX_CONCURRENT_NODE_BUILDS);
+            while let Some((id, unlocked)) = unlocking.next().await {
+                match unlocked {
+                    Ok(unlocked) => {
+                        let uid = NodeUid::new(volume_id.clone(), id.clone());
+                        let key = unlocked.node_key;
+                        self.cache.lock().await.folder_keys.put(uid, key.clone());
+                        keys.insert(id, key);
+                    }
+                    Err(error) => {
+                        tracing::debug!(link_id = %id, %error, "a parent folder did not unlock");
+                    }
+                }
+            }
+            folders = waiting;
+        }
     }
 
     /// The run of ancestors starting at `first` that the entity cache can name
