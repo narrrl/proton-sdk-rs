@@ -19,6 +19,7 @@ pub use report::{AddressKeyReport, AddressReport, KeyReport, UserKeyReport};
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
@@ -36,6 +37,10 @@ use dtos::{
 };
 
 pub use dtos::KeySalt;
+
+/// How long [`AccountClient::public_keys`] answers "none" after a lookup that
+/// failed, before it asks again.
+const KEY_LOOKUP_PAUSE: Duration = Duration::from_secs(60);
 
 /// Public view of an email address attached to the account.
 #[derive(Debug, Clone)]
@@ -115,6 +120,8 @@ struct Cache {
     default_failed: Option<String>,
     /// email → active (non-compromised) public keys, for authorship verification.
     public_keys: HashMap<String, Vec<PublicKey>>,
+    /// When a lookup of an email's public keys last failed.
+    failed_key_lookups: HashMap<String, Instant>,
 }
 
 impl AccountClient {
@@ -308,8 +315,10 @@ impl AccountClient {
     /// Active public keys for an email address, used to verify authorship
     /// signatures. Mirrors C# `AddressOperations.GetPublicKeysAsync`:
     /// `core/v4/keys/all?InternalOnly=1&Email=…`, keeping only keys whose
-    /// `Flags` mark them not-compromised. Cached per email; a lookup that failed
-    /// is not, so the next call asks again.
+    /// `Flags` mark them not-compromised. Cached per email. After a lookup that
+    /// failed the answer is "none" for a minute, then the next call asks
+    /// again: a listing checks one author's signature on every node, and
+    /// would otherwise ask a server in trouble once for each.
     ///
     /// Because verification is non-fatal, a resolution failure (unknown
     /// address, external domain, transport error) is logged and yields an empty
@@ -320,6 +329,11 @@ impl AccountClient {
             let cache = self.inner.cache.lock().await;
             if let Some(keys) = cache.public_keys.get(email) {
                 return keys.clone();
+            }
+            if let Some(failed) = cache.failed_key_lookups.get(email)
+                && failed.elapsed() < KEY_LOOKUP_PAUSE
+            {
+                return Vec::new();
             }
         }
 
@@ -352,6 +366,12 @@ impl AccountClient {
             Ok(keys) => keys,
             Err(e) => {
                 tracing::warn!(%email, error = %e, "failed to resolve public keys; treating as unverified");
+                self.inner
+                    .cache
+                    .lock()
+                    .await
+                    .failed_key_lookups
+                    .insert(email.to_owned(), Instant::now());
                 Vec::new()
             }
         }
@@ -692,11 +712,10 @@ mod tests {
         assert!(client.fetch_public_keys("a@b.c").await.is_err());
         client.public_keys("a@b.c").await;
         client.public_keys("a@b.c").await;
-        assert_eq!(
-            served.load(std::sync::atomic::Ordering::SeqCst),
-            3,
-            "the failure was remembered"
-        );
+        let served = || served.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(served(), 2, "checking signatures asks once, then waits");
+        assert!(client.fetch_public_keys("a@b.c").await.is_err());
+        assert_eq!(served(), 3, "an invitation always asks");
     }
 
     /// A session pointed at a loopback server that answers every request with

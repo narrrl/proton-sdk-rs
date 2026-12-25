@@ -362,7 +362,7 @@ impl Node {
 ///
 /// The discriminant is the wire `Type` value sent to the API and the key the
 /// download path sorts by when building the content manifest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(i32)]
 pub enum ThumbnailType {
     /// The small thumbnail (`Type = 1`).
@@ -421,6 +421,9 @@ pub struct FileThumbnail {
     pub file_uid: NodeUid,
     /// The decrypted thumbnail bytes, or the error encountered for this file.
     pub result: proton_sdk::error::Result<Vec<u8>>,
+    /// Whether the server answered that the file has no thumbnail of the type
+    /// asked for. `result` is an error then too, but asking again is no use.
+    pub missing: bool,
 }
 
 impl FileThumbnail {
@@ -428,6 +431,7 @@ impl FileThumbnail {
         Self {
             file_uid,
             result: Ok(bytes),
+            missing: false,
         }
     }
 
@@ -435,6 +439,17 @@ impl FileThumbnail {
         Self {
             file_uid,
             result: Err(error),
+            missing: false,
+        }
+    }
+
+    pub(crate) fn missing(file_uid: NodeUid) -> Self {
+        let error = proton_sdk::error::ProtonError::invalid_operation(format!(
+            "node {file_uid} has no thumbnail of the requested type"
+        ));
+        Self {
+            missing: true,
+            ..Self::err(file_uid, error)
         }
     }
 }

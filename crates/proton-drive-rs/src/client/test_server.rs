@@ -12,11 +12,25 @@ use super::ProtonDriveClient;
 /// A client whose every request is answered by `answer`, which is given the
 /// request line and returns the HTTP status and the body. Returns the request
 /// lines seen too.
-pub(crate) async fn client_answering(
-    mut answer: impl FnMut(&str) -> (u16, serde_json::Value) + Send + 'static,
-) -> (ProtonDriveClient, Arc<Mutex<Vec<String>>>) {
+pub(crate) async fn client_answering<A>(answer: A) -> (ProtonDriveClient, Arc<Mutex<Vec<String>>>)
+where
+    A: FnMut(&str) -> (u16, serde_json::Value) + Send + 'static,
+{
+    let (client, seen, _) = client_answering_at(|_| answer).await;
+    (client, seen)
+}
+
+/// As [`client_answering`], for answers that hold URLs of the server itself:
+/// `answers` is given its address, which is returned too.
+pub(crate) async fn client_answering_at<A>(
+    answers: impl FnOnce(String) -> A,
+) -> (ProtonDriveClient, Arc<Mutex<Vec<String>>>, String)
+where
+    A: FnMut(&str) -> (u16, serde_json::Value) + Send + 'static,
+{
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/", listener.local_addr().unwrap());
+    let mut answer = answers(base.clone());
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = seen.clone();
     tokio::spawn(async move {
@@ -52,5 +66,5 @@ pub(crate) async fn client_answering(
         },
     )
     .unwrap();
-    (ProtonDriveClient::new(&session, "password"), seen)
+    (ProtonDriveClient::new(&session, "password"), seen, base)
 }

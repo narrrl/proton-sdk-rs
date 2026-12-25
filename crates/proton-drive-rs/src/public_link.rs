@@ -940,10 +940,11 @@ impl ProtonDrivePublicLinkClient {
             .node_key;
         let content_key = self.content_key(&details, &node_key)?;
 
-        let (revision, blocks) = self
+        let mut revision = self
             .transport
-            .list_blocks(&uid.volume_id, &uid.link_id, &revision_id)
+            .block_page(&uid.volume_id, &uid.link_id, &revision_id, 0)
             .await?;
+        let first_page = std::mem::take(&mut revision.blocks);
 
         // Prefer the revision's own extended attributes. Fall back to the copy
         // the link-details response above already delivered for the *active*
@@ -966,7 +967,17 @@ impl ProtonDrivePublicLinkClient {
             }
         });
 
-        let block_sizes = rank_block_sizes(common.as_ref(), &revision_id, blocks.len())?;
+        let (blocks, block_count) = self
+            .transport
+            .reader_blocks(
+                &uid.volume_id,
+                &uid.link_id,
+                &revision_id,
+                first_page,
+                common.as_ref(),
+            )
+            .await?;
+        let block_sizes = rank_block_sizes(common.as_ref(), &revision_id, block_count)?;
 
         Ok(RevisionReader::new(
             self.transport.clone(),
@@ -1083,12 +1094,7 @@ impl ProtonDrivePublicLinkClient {
                     Ok((content_key, Some(id))) => {
                         targets.insert(id, (uid, content_key));
                     }
-                    Ok((_, None)) => results.push(FileThumbnail::err(
-                        uid.clone(),
-                        ProtonError::invalid_operation(format!(
-                            "node {uid} has no thumbnail of the requested type"
-                        )),
-                    )),
+                    Ok((_, None)) => results.push(FileThumbnail::missing(uid)),
                     Err(e) => results.push(FileThumbnail::err(uid, e)),
                 }
             }
@@ -1204,9 +1210,9 @@ impl ProtonDrivePublicLinkClient {
         let content_key = self.content_key(&details, &node_key)?;
 
         // The thumbnail headers ride along with the revision's block listing.
-        let (revision, _blocks) = self
+        let revision = self
             .transport
-            .list_blocks(&uid.volume_id, &uid.link_id, &revision_id)
+            .block_page(&uid.volume_id, &uid.link_id, &revision_id, 0)
             .await?;
         let wanted = thumbnail_type.as_i32();
         let thumbnail_id = revision

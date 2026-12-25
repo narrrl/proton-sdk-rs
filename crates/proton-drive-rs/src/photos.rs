@@ -393,6 +393,20 @@ impl ProtonPhotosClient {
             .await
     }
 
+    /// As [`enumerate_thumbnails`](Self::enumerate_thumbnails), but hands each
+    /// thumbnail to `each` as it arrives. See
+    /// [`ProtonDriveClient::enumerate_thumbnails_with`].
+    pub async fn enumerate_thumbnails_with(
+        &self,
+        uids: &[NodeUid],
+        thumbnail_type: ThumbnailType,
+        each: impl FnMut(FileThumbnail) + Send,
+    ) {
+        self.drive
+            .enumerate_thumbnails_with_ctx(uids, thumbnail_type, true, each)
+            .await;
+    }
+
     /// Find active photos with the same name and plaintext SHA-1 digest.
     pub async fn find_duplicates(&self, name: &str, contents: &[u8]) -> Result<Vec<NodeUid>> {
         self.drive.find_photo_duplicates(name, contents).await
