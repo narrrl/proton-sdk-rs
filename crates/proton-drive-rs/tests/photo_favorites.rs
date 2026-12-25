@@ -4,6 +4,7 @@
 mod server;
 
 use proton_drive_rs::{PhotoTag, PhotoTagsUpdate, PhotoUploadMetadata, ProtonPhotosClient};
+use proton_sdk::crypto::PrivateKey;
 use proton_sdk::ids::{LinkId, NodeUid, VolumeId};
 use server::{Server, client, run, server};
 
@@ -28,8 +29,21 @@ async fn upload(photos: &ProtonPhotosClient, name: &str, main: Option<&NodeUid>)
         .unwrap()
 }
 
-/// The same photo as on somebody else's volume.
-fn shared(uid: &NodeUid) -> NodeUid {
+/// Share an album with `uid` and its related photos: the photo as it is on
+/// somebody else's volume.
+async fn share(
+    server: &Server,
+    account: &PrivateKey,
+    photos: &ProtonPhotosClient,
+    uid: &NodeUid,
+    related: &[NodeUid],
+) -> NodeUid {
+    let album = photos.create_album("shared").await.unwrap();
+    let added = photos.add_photos_to_album(&album, std::slice::from_ref(uid));
+    added.await.unwrap().remove(0).1.unwrap();
+    for uid in related.iter().chain([uid]) {
+        server.share_in_album(account, &uid.link_id.to_string());
+    }
     NodeUid::new(VolumeId::new("theirs"), uid.link_id.clone())
 }
 
@@ -55,11 +69,16 @@ async fn favorite_all(photos: &ProtonPhotosClient, uids: &[NodeUid]) {
 }
 
 async fn photos_server() -> (Server, ProtonPhotosClient, ProtonPhotosClient) {
+    let (server, _, writer, reader) = photos_server_with_key().await;
+    (server, writer, reader)
+}
+
+async fn photos_server_with_key() -> (Server, PrivateKey, ProtonPhotosClient, ProtonPhotosClient) {
     let (server, key) = server().await;
     let writer = ProtonPhotosClient::from_drive_client(client(&server, &key));
     let reader = ProtonPhotosClient::from_drive_client(client(&server, &key));
     writer.get_or_create_photos_root().await.unwrap();
-    (server, writer, reader)
+    (server, key.key, writer, reader)
 }
 
 #[test]
@@ -87,11 +106,12 @@ fn timeline_photos_are_favorited_without_a_body_and_looked_up_together() {
 #[test]
 fn a_shared_photo_is_sent_along_with_its_related_photos() {
     run(async {
-        let (server, writer, reader) = photos_server().await;
+        let (server, key, writer, reader) = photos_server_with_key().await;
         let main = upload(&writer, "main.jpg", None).await;
-        upload(&writer, "live.mov", Some(&main)).await;
+        let live = upload(&writer, "live.mov", Some(&main)).await;
+        let main = share(&server, &key, &writer, &main, &[live]).await;
 
-        favorite_all(&writer, &[shared(&main)]).await;
+        favorite_all(&reader, &[main]).await;
         let brought = server.take_brought();
         let data = &brought[0].sent["PhotoData"];
         // The photo is signed, so the server would reject a second signature.
@@ -102,6 +122,23 @@ fn a_shared_photo_is_sent_along_with_its_related_photos() {
         }
         assert_in_timeline(&reader, brought[0].link.as_ref().unwrap(), "main.jpg").await;
         assert_in_timeline(&reader, &brought[0].related[0], "live.mov").await;
+    });
+}
+
+/// The server hides the parent, and lists an album that we cannot open first.
+#[test]
+fn a_photo_in_a_shared_album_opens() {
+    run(async {
+        let (server, key, writer, reader) = photos_server_with_key().await;
+        let photo = upload(&writer, "shared.jpg", None).await;
+        let photo = share(&server, &key, &writer, &photo, &[]).await;
+
+        let node = reader.get_node(&photo).await.unwrap().unwrap();
+        assert_eq!(node.name, "shared.jpg");
+        let nodes = reader.enumerate_nodes(std::slice::from_ref(&photo));
+        assert_eq!(nodes.await.unwrap()[0].name, "shared.jpg");
+        let content = reader.download_photo(&photo).await.unwrap();
+        assert_eq!(content, b"shared.jpg");
     });
 }
 
@@ -126,9 +163,10 @@ fn a_photo_of_ours_that_is_only_in_an_album_is_sent_along() {
 #[test]
 fn an_anonymous_photo_is_signed_when_favorited_or_copied() {
     run(async {
-        let (server, writer, reader) = photos_server().await;
-        let photo = shared(&upload(&writer, "anonymous.jpg", None).await);
+        let (server, key, writer, reader) = photos_server_with_key().await;
+        let photo = upload(&writer, "anonymous.jpg", None).await;
         server.make_anonymous(&photo.link_id.to_string());
+        let photo = share(&server, &key, &writer, &photo, &[]).await;
         // Another client puts a shared photo into an album of ours.
         let album = writer.create_album("album").await.unwrap();
 

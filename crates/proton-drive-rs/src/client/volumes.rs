@@ -153,6 +153,7 @@ impl ProtonDriveClient {
         &self,
         volume_id: &VolumeId,
         root_id: &LinkId,
+        share_id: Option<&ShareId>,
     ) -> Result<PrivateKey> {
         self.ensure_my_files().await?;
         if self
@@ -175,7 +176,7 @@ impl ProtonDriveClient {
         }
 
         let root_uid = NodeUid::new(volume_id.clone(), root_id.clone());
-        if let Some(key) = self.shared_with_me_share_key(&root_uid).await? {
+        if let Some(key) = self.shared_with_me_share_key(&root_uid, share_id).await? {
             return Ok(key);
         }
 
@@ -191,6 +192,7 @@ impl ProtonDriveClient {
         &self,
         volume_id: &VolumeId,
         root_id: &LinkId,
+        share_id: Option<&ShareId>,
     ) -> Result<PrivateKey> {
         let has_photos = self.ensure_photos().await?;
         let own_root = has_photos
@@ -206,7 +208,7 @@ impl ProtonDriveClient {
         }
 
         let root_uid = NodeUid::new(volume_id.clone(), root_id.clone());
-        if let Some(key) = self.shared_with_me_share_key(&root_uid).await? {
+        if let Some(key) = self.shared_with_me_share_key(&root_uid, share_id).await? {
             return Ok(key);
         }
 
@@ -214,9 +216,19 @@ impl ProtonDriveClient {
     }
 
     /// The membership share key for a node shared with us, or `None` when the
-    /// node is not one. A cached listing that misses is re-paged once, so a
+    /// node is not one. `share_id` is what the node's own details name, which is
+    /// all C# goes by; the listing, which leaves out shared albums, is only for
+    /// details that name none. A cached listing that misses is re-paged once, so a
     /// share joined since the last listing still resolves.
-    async fn shared_with_me_share_key(&self, uid: &NodeUid) -> Result<Option<PrivateKey>> {
+    async fn shared_with_me_share_key(
+        &self,
+        uid: &NodeUid,
+        share_id: Option<&ShareId>,
+    ) -> Result<Option<PrivateKey>> {
+        if let Some(share_id) = share_id {
+            let (key, _address_id) = self.share_key_by_id(share_id).await?;
+            return Ok(Some(key));
+        }
         let was_cached = self.cache.lock().await.shared_with_me_shares.is_some();
         let mut share_id = self.shared_with_me_shares(false).await?.get(uid).cloned();
         if share_id.is_none() && was_cached {

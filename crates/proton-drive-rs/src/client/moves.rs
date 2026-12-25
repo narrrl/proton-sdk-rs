@@ -761,6 +761,8 @@ mod tests {
             id: LinkId::new(id),
             link_type: 1,
             parent_id: parent_id.map(LinkId::new),
+            album_ids: Vec::new(),
+            share_id: None,
             state: 1,
             creation_time: 0,
             modification_time: 0,

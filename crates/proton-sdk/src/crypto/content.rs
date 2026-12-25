@@ -446,19 +446,48 @@ impl PrivateKey {
     /// Mirrors C# `nodeKey.DecryptSessionKey(contentKeyPacket.Span)`. The PKESK
     /// may target either the node's primary key or an encryption subkey, so both
     /// are tried (the underlying NativeAOT lib does this matching for us).
+    ///
+    /// There may be more PKESKs behind the first, each for another key: a photo
+    /// in an album has one for the timeline and one for the album.
     pub fn decrypt_content_key(&self, packet_bytes: &[u8]) -> Result<ContentKey, CryptoError> {
         let mut parser = PacketParser::new(Cursor::new(packet_bytes));
         let packet = parser
             .next()
             .ok_or_else(|| CryptoError::Parse("empty content key packet".into()))?
             .map_err(|e| CryptoError::Parse(format!("content key packet: {e}")))?;
-
-        let Packet::PublicKeyEncryptedSessionKey(pkesk) = packet else {
+        let Packet::PublicKeyEncryptedSessionKey(first) = packet else {
             return Err(CryptoError::Parse(
                 "content key packet is not a PKESK".into(),
             ));
         };
+        let mut pkesks = vec![first];
+        while let Some(Ok(Packet::PublicKeyEncryptedSessionKey(next))) = parser.next() {
+            pkesks.push(next);
+        }
+        // A failed attempt may cost an S2K derivation, so ours goes first.
+        pkesks.sort_by_key(|pkesk| !self.is_recipient(pkesk));
 
+        let mut first_error = None;
+        for pkesk in &pkesks {
+            match self.decrypt_pkesk(pkesk) {
+                Ok(key) => return Ok(key),
+                Err(error) => first_error = first_error.or(Some(error)),
+            }
+        }
+        Err(first_error.expect("there is at least one PKESK"))
+    }
+
+    fn is_recipient(&self, pkesk: &PublicKeyEncryptedSessionKey) -> bool {
+        let key = self.key();
+        let mut subkeys = key.secret_subkeys.iter();
+        subkeys.any(|subkey| pkesk.match_identity(&subkey.key))
+            || pkesk.match_identity(&key.primary_key)
+    }
+
+    fn decrypt_pkesk(
+        &self,
+        pkesk: &PublicKeyEncryptedSessionKey,
+    ) -> Result<ContentKey, CryptoError> {
         let values = pkesk
             .values()
             .map_err(|e| CryptoError::Parse(format!("content key PKESK values: {e}")))?;
@@ -498,7 +527,7 @@ impl PrivateKey {
 impl PrivateKey {
     /// Recover the session key of an armored PGP message addressed to this key.
     ///
-    /// De-armors the message and decrypts its leading PKESK to recover the
+    /// De-armors the message and decrypts its PKESK for this key to recover the
     /// symmetric session key (the trailing SEIPD is ignored). Used when creating
     /// a share to lift a node's passphrase/name session keys so they can be
     /// re-encrypted to the share key (JS `getNodePrivateAndSessionKeys`).
@@ -533,8 +562,8 @@ impl PrivateKey {
         std::io::Read::read_to_end(&mut dearmor, &mut raw)
             .map_err(|e| CryptoError::Parse(format!("de-armor message: {e}")))?;
 
-        // Recover the session key from the leading PKESK (decrypt_content_key
-        // reads only that packet) and serialize the original SEIPD body to
+        // Recover the session key from the PKESK for this key (decrypt_content_key
+        // reads only those packets) and serialize the original SEIPD body to
         // preserve the ciphertext — and thus the plaintext and its signature.
         let session = self.decrypt_content_key(&raw)?;
         let body = serialize_seipd(&raw)?;
@@ -982,6 +1011,38 @@ mod tests {
             .key
             .verify_detached_signature(&signature, &recovered)
             .expect("passphrase signature still verifies");
+    }
+
+    #[test]
+    fn rewrap_message_to_finds_the_key_packet_of_the_current_parent() {
+        // A photo in an album: one data packet, and a key packet each for the
+        // timeline and the album. Either parent has to find its own.
+        let timeline = super::super::encrypt::generate_node_key().expect("timeline");
+        let album = super::super::encrypt::generate_node_key().expect("album");
+        let target = super::super::encrypt::generate_node_key().expect("target");
+        let secret = b"node-key locking passphrase bytes";
+        let dearmor = |armored: &str| {
+            let mut raw = Vec::new();
+            std::io::Read::read_to_end(&mut Dearmor::new(armored.as_bytes()), &mut raw).unwrap();
+            raw
+        };
+
+        let armored = timeline.key.encrypt(secret).expect("encrypt");
+        let session = timeline.key.recover_message_session_key(&armored).unwrap();
+        let mut raw = session.to_packet(&timeline.key).unwrap();
+        raw.extend(session.to_packet(&album.key).unwrap());
+        raw.extend(serialize_seipd(&dearmor(&armored)).unwrap());
+        let mut both = Vec::new();
+        let block = pgp::armor::BlockType::Message;
+        pgp::armor::write(&RawPackets(&raw), block, &mut both, None, true).unwrap();
+        let both = String::from_utf8(both).unwrap();
+
+        for parent in [&timeline.key, &album.key] {
+            let rewrapped = parent.rewrap_message_to(&both, &target.key).unwrap();
+            let read = target.key.decrypt_armored_message(&rewrapped).unwrap();
+            assert_eq!(read, secret);
+        }
+        assert!(target.key.recover_message_session_key(&both).is_err());
     }
 
     #[test]

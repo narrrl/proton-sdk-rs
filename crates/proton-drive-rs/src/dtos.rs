@@ -787,6 +787,15 @@ pub struct LinkDto {
     pub link_type: i32,
     #[serde(rename = "ParentLinkID")]
     pub parent_id: Option<LinkId>,
+    /// The albums a photo is in, copied from its `Photo` block when the link is
+    /// fetched. The API hides the parent of a photo in an album shared with us;
+    /// the album's key opens the photo then.
+    #[serde(skip)]
+    pub album_ids: Vec<LinkId>,
+    /// The share this link is the root of, copied from its `Sharing` block. Its
+    /// key opens a link that comes without a parent.
+    #[serde(skip)]
+    pub share_id: Option<ShareId>,
     #[serde(rename = "State")]
     pub state: i32,
     #[serde(rename = "CreateTime")]

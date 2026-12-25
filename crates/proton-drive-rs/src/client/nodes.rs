@@ -473,7 +473,16 @@ impl ProtonDriveClient {
             format!("v2/volumes/{volume_id}/links")
         };
         let body = LinkDetailsRequest { link_ids };
-        self.http.post_query(&path, &body).await
+        let mut response: LinkDetailsResponse = self.http.post_query(&path, &body).await?;
+        for details in &mut response.links {
+            if let Some(photo) = &details.photo {
+                let albums = photo.album_inclusions.iter();
+                details.link.album_ids = albums.map(|album| album.album_link_id.clone()).collect();
+            }
+            let sharing = details.sharing.as_ref();
+            details.link.share_id = sharing.map(|sharing| sharing.share_id.clone());
+        }
+        Ok(response)
     }
 
     async fn build_node(

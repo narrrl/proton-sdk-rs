@@ -22,6 +22,13 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ### Fixed
 
+- **Albums shared with us, and the photos in them, open.** Reading, downloading, saving or
+  favoriting them failed with `missing key`. The server names no parent for such a photo, so
+  its key now comes from the album, and the album's from the share that its own details name.
+  The listing used before leaves shared albums out.
+- A photo in an album can be brought into the timeline or another album by whoever sees it
+  through the album. Its passphrase is encrypted for several keys, and only the first was
+  tried.
 - A photo of our own that is only in an album is favorited with the data the server needs
   to put it in the timeline. It was sent as if it were there already.
 - A photo that nobody signed, such as an upload through a public link, gets our passphrase

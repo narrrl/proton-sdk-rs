@@ -17,7 +17,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use proton_drive_rs::ProtonDriveClient;
 use proton_sdk::account::KeyPassphrases;
 use proton_sdk::config::ProtonClientConfiguration;
-use proton_sdk::crypto::{GeneratedNodeKey, generate_node_key};
+use proton_sdk::crypto::{GeneratedNodeKey, PrivateKey, generate_node_key};
 use proton_sdk::ids::{SessionId, UserId};
 use proton_sdk::session::{PasswordMode, ProtonApiSession, ResumeParameters};
 use serde_json::{Value, json};
@@ -88,6 +88,10 @@ struct State {
     /// What each photo was last added to an album with, and the album.
     album_entries: HashMap<String, (String, Value)>,
     brought: Vec<Brought>,
+    /// What an invited account gets of the links on the volume `theirs`.
+    shared: HashMap<String, Value>,
+    /// The share that opens `shared` albums.
+    membership: Option<Value>,
     links: HashMap<String, Value>,
     children: HashMap<String, Vec<String>>,
     blocks: HashMap<String, BTreeMap<i64, String>>,
@@ -167,6 +171,42 @@ impl Server {
     /// Forget the routes that a self-hosted server may not have.
     pub fn make_older(&self) {
         self.state.lock().unwrap().older = true;
+    }
+
+    /// Share the album that `link` was added to last, as an invited account sees
+    /// it on the volume `theirs`: neither has a parent, the photo names its
+    /// albums, and only the album names the share that opens it.
+    pub fn share_in_album(&self, account: &PrivateKey, link: &str) {
+        let mut state = self.state.lock().unwrap();
+        let (album, entry) = state.album_entries[link].clone();
+        let mut photo = state.links[link].clone();
+        rewrap(&mut photo, &album, &entry);
+        photo["Link"]["ParentLinkID"] = Value::Null;
+        photo["Photo"]["Albums"] = json!([
+            { "AlbumLinkID": "not-ours", "AddedTime": 1 },
+            { "AlbumLinkID": album, "AddedTime": 1 },
+        ]);
+        state.shared.insert(link.to_owned(), photo);
+
+        let mut node = state.links[&album].clone();
+        node["Link"]["ParentLinkID"] = Value::Null;
+        node["Sharing"] = json!({ "ShareID": "membership" });
+        state.shared.insert(album.clone(), node);
+
+        // An album is locked to the key of the photos root, so that is the key
+        // of the share, with its passphrase for the invited account.
+        let text = |value: &Value| value.as_str().unwrap().to_owned();
+        let share = state.photos_share.as_ref().unwrap();
+        let passphrase = account.decrypt_armored_message(&text(&share["Passphrase"]));
+        let share = PrivateKey::from_armored(&text(&share["Key"]), &passphrase.unwrap()).unwrap();
+        let root = &state.links["photos-root"]["Link"];
+        let passphrase = share.decrypt_armored_message(&text(&root["NodePassphrase"]));
+        let passphrase = passphrase.unwrap();
+        state.membership = Some(json!({
+            "ShareID": "membership", "VolumeID": "theirs", "LinkID": album, "Key": root["NodeKey"], "AddressID": "address",
+            "Passphrase": account.encrypt(&passphrase).unwrap(),
+            "PassphraseSignature": account.sign_detached(&passphrase).unwrap(),
+        }));
     }
 
     /// Take a photo out of the timeline, so that it is only in the album it was
@@ -418,9 +458,14 @@ fn answer(
             let related = &sent["Photos"]["RelatedPhotos"];
             bring_photo(state, id, parent, &sent, related, &sent)
         }
-        ("POST", ["drive", "v2" | "photos", "volumes", _, "links"]) => {
+        ("GET", ["drive", "shares", "membership"]) => state.membership.clone().unwrap(),
+        ("POST", ["drive", "v2" | "photos", "volumes", volume, "links"]) => {
+            let links = match *volume {
+                "theirs" => &state.shared,
+                _ => &state.links,
+            };
             let asked = sent["LinkIDs"].as_array().unwrap();
-            let found = asked.iter().filter_map(|id| state.links.get(id.as_str()?));
+            let found = asked.iter().filter_map(|id| links.get(id.as_str()?));
             json!({ "Links": found.cloned().collect::<Vec<_>>() })
         }
         ("POST", ["drive", "v2", "volumes", _, what @ ("folders" | "files")]) => {
