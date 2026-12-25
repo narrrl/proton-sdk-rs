@@ -7,13 +7,17 @@ use proton_sdk::error::{ProtonApiError, ProtonError, Result};
 use proton_sdk::ids::{LinkId, NodeUid, VolumeId};
 use proton_sdk::telemetry::TelemetryExt;
 
-use super::{ProtonDriveClient, hmac_sha256};
+use super::moves::anonymous_passphrase_signature;
+use super::nodes::reencrypt_name;
+use super::{MAX_BATCH_COUNT, ProtonDriveClient, hmac_sha256};
 use crate::dtos::{
     AddPhotoToAlbumEntry, AddPhotosToAlbumRequest, CopyLinkResponse, CopyPhotoContent,
-    CopyPhotoRelatedItem, CopyPhotoRequest, TransferPhotoLinkItem, TransferPhotosRequest,
+    CopyPhotoRelatedItem, CopyPhotoRequest, FavoritePhotoData, FavoritePhotoLink,
+    FavoritePhotoRequest, FavoriteRelatedPhoto, TransferPhotoLinkItem, TransferPhotosRequest,
     TransferPhotosResponse,
 };
 use crate::node::NodeKind;
+use crate::photos::{PhotoTag, PhotoTagsUpdate};
 
 /// Where same-volume photos go in, which decides the endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,9 +43,17 @@ pub(super) struct PhotoTransferTarget {
     pub(super) signing_key: PrivateKey,
 }
 
+/// What a run of favorites shares; see `prepare_favorites`.
+pub(super) struct Favorites {
+    /// The timeline root.
+    target: PhotoTransferTarget,
+    /// The photos of the run that are in it.
+    in_timeline: HashSet<LinkId>,
+}
+
 /// One photo re-encrypted for a target node, plus its related photos (C#
-/// `TransferEncryptedPhotoPayload`). Feeds both the album `add-multiple` entries
-/// and the timeline transfer/copy requests, which all want the same ciphertext
+/// `TransferEncryptedPhotoPayload`). Feeds the album `add-multiple` entries, the
+/// timeline transfer/copy requests and the favorite request, which all want the same ciphertext
 /// and hashes in slightly different wire shapes.
 #[derive(Debug, Clone)]
 struct PhotoTargetPayload {
@@ -56,6 +68,8 @@ struct PhotoTargetPayload {
     name: String,
     name_signature_email: String,
     passphrase: String,
+    /// Only for an anonymously signed photo, whose passphrase we then sign.
+    passphrase_signature: Option<String>,
     content_hash: String,
     /// Live-photo video and burst siblings, re-encrypted the same way. The
     /// server refuses a photo whose group is incomplete.
@@ -69,9 +83,10 @@ impl ProtonDriveClient {
     ///
     /// The passphrase is *rewrapped*, not re-encrypted from plaintext: only its
     /// key packet changes recipient, so the locked node key still unlocks and
-    /// the original `NodePassphraseSignature` stays valid (which is why the
-    /// payload carries no signature of its own — both upstreams sign one only
-    /// for photos whose key author is anonymous).
+    /// the original `NodePassphraseSignature` stays valid. Only a photo whose
+    /// key author is anonymous gets a signature of ours, as in both upstreams.
+    /// The name keeps its session key too, so members of a share on the photo
+    /// can still read it.
     async fn photo_target_payload(
         &self,
         uid: &NodeUid,
@@ -108,6 +123,7 @@ impl ProtonDriveClient {
             .resolve_parent_key_ctx(&uid.volume_id, link, true)
             .await?;
         let passphrase = parent_key.rewrap_message_to(&link.passphrase, target_key)?;
+        let passphrase_signature = anonymous_passphrase_signature(link, &parent_key, signing_key)?;
 
         Ok(PhotoTargetPayload {
             uid: uid.clone(),
@@ -117,9 +133,16 @@ impl ProtonDriveClient {
                 .map(|parent_id| NodeUid::new(uid.volume_id.clone(), parent_id)),
             original_name_hash: link.name_hash.clone(),
             name_hash: hex::encode(hmac_sha256(target_hash_key, node.name.as_bytes())),
-            name: target_key.encrypt_and_sign(signing_key, node.name.as_bytes(), true, false)?,
+            name: reencrypt_name(
+                &parent_key,
+                &link.name,
+                target_key,
+                signing_key,
+                node.name.as_bytes(),
+            )?,
             name_signature_email: email.to_string(),
             passphrase,
+            passphrase_signature,
             content_hash: hex::encode(hmac_sha256(
                 target_hash_key,
                 sha1.to_ascii_lowercase().as_bytes(),
@@ -163,30 +186,97 @@ impl ProtonDriveClient {
                 "this account has no photos volume to save photos to",
             ));
         }
-        let target_uid = self
+        let target = self.timeline_target().await?;
+
+        let outcomes = self.transfer_photos(&target, photo_uids).await?;
+        timer.success();
+        Ok(outcomes)
+    }
+
+    /// The timeline root as a transfer target. The photos volume has to be
+    /// resolved already.
+    async fn timeline_target(&self) -> Result<PhotoTransferTarget> {
+        let uid = self
             .cache
             .lock()
             .await
             .photos_root
             .clone()
-            .expect("ensure_photos populated the photos root");
-        let target_key = self.folder_node_key(&target_uid).await?;
-        let target_hash_key = self
-            .parent_hash_key_ctx(&target_uid, &target_key, true)
-            .await?;
+            .ok_or_else(|| ProtonError::invalid_operation("account has no photos volume"))?;
+        let key = self.folder_node_key(&uid).await?;
+        let hash_key = self.parent_hash_key_ctx(&uid, &key, true).await?;
         let (_address_id, email, signing_key) = self.photos_membership_address().await?;
-        let target = PhotoTransferTarget {
-            uid: target_uid,
+        Ok(PhotoTransferTarget {
+            uid,
             kind: PhotoTransferKind::Timeline,
-            key: target_key,
-            hash_key: target_hash_key,
+            key,
+            hash_key,
             email,
             signing_key,
-        };
+        })
+    }
 
-        let outcomes = self.transfer_photos(&target, photo_uids).await?;
-        timer.success();
-        Ok(outcomes)
+    /// What favoriting `updates` takes, or `None` when none of them favorites
+    /// anything (C# `EnumerateNodeUidsWithFavoritePayloadsAsync`). A favorite
+    /// lives in our timeline, so an account without a photos volume gets one.
+    pub(super) async fn prepare_favorites(
+        &self,
+        updates: &[PhotoTagsUpdate],
+    ) -> Result<Option<Favorites>> {
+        let uids: Vec<NodeUid> = updates
+            .iter()
+            .filter(|update| update.tags_to_add.contains(&PhotoTag::Favorite))
+            .map(|update| update.node_uid.clone())
+            .collect();
+        if uids.is_empty() {
+            return Ok(None);
+        }
+        self.ensure_or_create_photos().await?;
+        let target = self.timeline_target().await?;
+
+        // Only the parent tells a timeline photo from one that is just in an
+        // album, and only our own volume holds our timeline.
+        let link_ids: Vec<LinkId> = uids
+            .into_iter()
+            .filter(|uid| uid.volume_id == target.uid.volume_id)
+            .map(|uid| uid.link_id)
+            .collect();
+        let mut in_timeline = HashSet::new();
+        for chunk in link_ids.chunks(MAX_BATCH_COUNT) {
+            let details = self
+                .get_link_details_ctx(&target.uid.volume_id, chunk, true)
+                .await?;
+            in_timeline.extend(
+                details
+                    .links
+                    .into_iter()
+                    .filter(|details| details.link.parent_id.as_ref() == Some(&target.uid.link_id))
+                    .map(|details| details.link.id),
+            );
+        }
+        Ok(Some(Favorites {
+            target,
+            in_timeline,
+        }))
+    }
+
+    /// Mark one photo a favorite. A photo in our timeline root only needs the
+    /// request; any other, on someone else's volume or only in an album of
+    /// ours, is sent along re-encrypted for that root, related photos included.
+    pub(super) async fn favorite_photo(&self, uid: &NodeUid, favorites: &Favorites) -> Result<()> {
+        let NodeUid { volume_id, link_id } = uid;
+        let path = format!("photos/volumes/{volume_id}/links/{link_id}/favorite");
+        let target = &favorites.target;
+        let _: proton_sdk::api::ApiResponse =
+            if *volume_id == target.uid.volume_id && favorites.in_timeline.contains(link_id) {
+                // An empty object, not `()`: serde renders the unit type as
+                // `null`, which the API rejects.
+                self.http.post(&path, &serde_json::json!({})).await?
+            } else {
+                let payload = self.transfer_photo_payload(uid, &[], target).await?;
+                self.http.post(&path, &favorite_request(payload)).await?
+            };
+        Ok(())
     }
 
     /// Bring photos into `target`, the timeline root or an album, with one
@@ -496,8 +586,8 @@ impl ProtonDriveClient {
             name: payload.name.clone(),
             name_signature_email: payload.name_signature_email.clone(),
             passphrase: payload.passphrase.clone(),
-            passphrase_signature: None,
-            signature_email: None,
+            passphrase_signature: payload.passphrase_signature.clone(),
+            signature_email: signature_email(payload),
             photos: CopyPhotoContent {
                 content_hash: payload.content_hash.clone(),
                 related_photos: payload
@@ -547,8 +637,48 @@ fn album_entry(payload: &PhotoTargetPayload) -> AddPhotoToAlbumEntry {
     }
 }
 
+/// Who signed the passphrase, for a photo we had to sign: the API wants the
+/// address only together with the signature.
+fn signature_email(payload: &PhotoTargetPayload) -> Option<String> {
+    payload
+        .passphrase_signature
+        .as_ref()
+        .map(|_| payload.name_signature_email.clone())
+}
+
+/// The body that favorites a photo from outside the timeline root (C#
+/// `ToFavoritePhotoData`).
+fn favorite_request(mut payload: PhotoTargetPayload) -> FavoritePhotoRequest {
+    let related_photos = std::mem::take(&mut payload.related)
+        .into_iter()
+        .map(|related| FavoriteRelatedPhoto {
+            link_id: related.uid.link_id.clone(),
+            link: favorite_link(related),
+        })
+        .collect();
+    FavoritePhotoRequest {
+        photo_data: FavoritePhotoData {
+            link: favorite_link(payload),
+            related_photos,
+        },
+    }
+}
+
+fn favorite_link(payload: PhotoTargetPayload) -> FavoritePhotoLink {
+    FavoritePhotoLink {
+        signature_email: signature_email(&payload),
+        name_hash: payload.name_hash,
+        name: payload.name,
+        name_signature_email: payload.name_signature_email,
+        passphrase: payload.passphrase,
+        content_hash: payload.content_hash,
+        passphrase_signature: payload.passphrase_signature,
+    }
+}
+
 /// One `transfer-multiple` link item, or `None` when the photo's link carries
 /// no name hash for the parent it is leaving — the endpoint needs it to match.
+/// It never carries a passphrase signature, as in both upstreams.
 fn transfer_link_item(payload: &PhotoTargetPayload) -> Option<TransferPhotoLinkItem> {
     Some(TransferPhotoLinkItem {
         link_id: payload.uid.link_id.clone(),

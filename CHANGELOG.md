@@ -9,6 +9,26 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+### Added
+
+- **Photos shared with us can be favorited.** `update_photos` used to refuse
+  `PhotoTag::Favorite` for a photo on another volume. It now sends the photo along,
+  re-encrypted for our timeline, with its related photos. An account without a photos
+  volume gets one.
+
+### Changed
+
+- `update_photos` looks for the photos volume only when an update adds `Favorite`.
+
+### Fixed
+
+- A photo of our own that is only in an album is favorited with the data the server needs
+  to put it in the timeline. It was sent as if it were there already.
+- A photo that nobody signed, such as an upload through a public link, gets our passphrase
+  signature when it is copied from another volume into an album or the timeline.
+- A photo saved to the timeline, or added to an album, keeps the session key of its name, so
+  that people it is shared with can still read the name.
+
 ## [0.19.0] — 2026-12-25
 
 ### Added

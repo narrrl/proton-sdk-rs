@@ -10,6 +10,7 @@ use sha1::Sha1;
 use sha2::Digest;
 
 use super::nodes::NodeDetail;
+use super::photo_transfers::Favorites;
 use super::trash::group_by_volume;
 use super::{MAX_BATCH_COUNT, ProtonDriveClient, hmac_sha256};
 use crate::dtos::{
@@ -505,47 +506,24 @@ impl ProtonDriveClient {
     /// Apply tag additions/removals to photos.
     ///
     /// Mirrors C# `PhotoOperations.UpdatePhotosAsync`: one outcome per input
-    /// update, in input order, so a photo that fails does not stop the others —
-    /// the outer `Err` is reserved for what makes the whole call impossible.
+    /// update, in input order, so a photo that fails does not stop the others.
+    /// The outer `Err` is reserved for what makes the whole call impossible:
+    /// a favorite among the updates, and no timeline root to put it in.
     /// `Favorite` is special-cased exactly as upstream: it is *set* through
-    /// `POST photos/volumes/{vid}/links/{lid}/favorite` and only for photos on
-    /// our own photos volume, while every other tag (and every removal,
-    /// `Favorite` included) goes through the tags endpoints.
-    ///
-    /// Favoriting a photo on someone else's volume needs the photo — and its
-    /// related photos — re-encrypted for our timeline root and sent as the
-    /// favorite request body (upstream `03b1cb7f`, `PhotoTransferPayloadBuilder`).
-    /// That is not ported, so such an update fails with an explicit error rather
-    /// than silently doing nothing.
+    /// `POST photos/volumes/{vid}/links/{lid}/favorite`, with the photo
+    /// re-encrypted for our timeline root unless it is already there, while
+    /// every other tag (and every removal, `Favorite` included) goes through
+    /// the tags endpoints.
     pub(crate) async fn update_photos(
         &self,
         updates: &[PhotoTagsUpdate],
     ) -> Result<Vec<(NodeUid, Result<()>)>> {
         let mut timer = self.telemetry.start("update_photos");
         timer.attr("photo_count", updates.len());
-        if updates.is_empty() {
-            timer.success();
-            return Ok(Vec::new());
-        }
-
-        // Resolved once: the volume a bodyless favorite is valid on. `None` when
-        // the account has no photos volume, which makes every favorite fail below.
-        let own_photos_volume = if self.ensure_photos().await? {
-            self.cache
-                .lock()
-                .await
-                .photos_root
-                .clone()
-                .map(|root| root.volume_id)
-        } else {
-            None
-        };
-
+        let favorites = self.prepare_favorites(updates).await?;
         let mut outcomes = Vec::with_capacity(updates.len());
         for update in updates {
-            let outcome = self
-                .apply_tag_update(update, own_photos_volume.as_ref())
-                .await;
+            let outcome = self.apply_tag_update(update, favorites.as_ref()).await;
             outcomes.push((update.node_uid.clone(), outcome));
         }
         timer.success();
@@ -555,71 +533,48 @@ impl ProtonDriveClient {
     /// [`update_photos`](Self::update_photos) as a stream: one outcome per
     /// photo, yielded as that photo's update finishes instead of after all of
     /// them (C# `PhotoOperations.UpdatePhotosAsync`'s
-    /// `IAsyncEnumerable<PhotoUpdateResult>`). The single `Err` item is the
-    /// photos-root resolution that makes the whole call impossible; it ends the
-    /// stream.
+    /// `IAsyncEnumerable<PhotoUpdateResult>`). An outer `Err` of the collecting
+    /// variant is the stream's only item here.
     pub(crate) fn update_photos_streaming<'a>(
         &'a self,
         updates: &[PhotoTagsUpdate],
     ) -> impl futures::Stream<Item = Result<(NodeUid, Result<()>)>> + 'a {
         let updates: VecDeque<PhotoTagsUpdate> = updates.iter().cloned().collect();
-        // `None` until the first item resolves the photos volume once, exactly
-        // as the collecting variant does before its loop.
-        let own_photos_volume: Option<Option<VolumeId>> = None;
+        // The outer `None` until the first item prepares the favorites, once.
+        let favorites: Option<Option<Favorites>> = None;
 
         stream::unfold(
-            (updates, own_photos_volume),
-            move |(mut updates, own_photos_volume): (VecDeque<_>, Option<Option<VolumeId>>)| async move {
-                let update = updates.pop_front()?;
-                let own_photos_volume = match own_photos_volume {
-                    Some(resolved) => resolved,
-                    None => match self.ensure_photos().await {
-                        Ok(true) => self
-                            .cache
-                            .lock()
-                            .await
-                            .photos_root
-                            .clone()
-                            .map(|root| root.volume_id),
-                        Ok(false) => None,
+            (updates, favorites),
+            move |(mut updates, favorites)| async move {
+                let favorites = match favorites {
+                    Some(prepared) => prepared,
+                    None => match self.prepare_favorites(updates.make_contiguous()).await {
+                        Ok(prepared) => prepared,
                         Err(e) => return Some((Err(e), (VecDeque::new(), Some(None)))),
                     },
                 };
-                let outcome = self
-                    .apply_tag_update(&update, own_photos_volume.as_ref())
-                    .await;
-                Some((
-                    Ok((update.node_uid.clone(), outcome)),
-                    (updates, Some(own_photos_volume)),
-                ))
+                let update = updates.pop_front()?;
+                let outcome = self.apply_tag_update(&update, favorites.as_ref()).await;
+                Some((Ok((update.node_uid, outcome)), (updates, Some(favorites))))
             },
         )
     }
 
     /// One photo's tag update (C# `PhotoOperations.ApplyTagUpdateAsync`).
+    /// `favorites` is what [`prepare_favorites`](Self::prepare_favorites) made
+    /// of the run this update is part of.
     async fn apply_tag_update(
         &self,
         update: &PhotoTagsUpdate,
-        own_photos_volume: Option<&VolumeId>,
+        favorites: Option<&Favorites>,
     ) -> Result<()> {
         let volume_id = &update.node_uid.volume_id;
         let link_id = &update.node_uid.link_id;
 
-        if update.tags_to_add.contains(&PhotoTag::Favorite) {
-            match own_photos_volume {
-                Some(own) if own == volume_id => {
-                    let path = format!("photos/volumes/{volume_id}/links/{link_id}/favorite");
-                    // An empty object, not `()`: serde renders the unit type as
-                    // `null`, which the API rejects.
-                    let _: proton_sdk::api::ApiResponse =
-                        self.http.post(&path, &serde_json::json!({})).await?;
-                }
-                _ => {
-                    return Err(ProtonError::invalid_operation(
-                        "favoriting a photo that is not on this account's photos volume is not supported yet",
-                    ));
-                }
-            }
+        if update.tags_to_add.contains(&PhotoTag::Favorite)
+            && let Some(favorites) = favorites
+        {
+            self.favorite_photo(&update.node_uid, favorites).await?;
         }
 
         // `Favorite` has its own endpoint and is never sent as a plain tag.

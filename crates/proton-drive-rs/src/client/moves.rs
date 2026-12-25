@@ -652,12 +652,8 @@ impl ProtonDriveClient {
             .await?;
 
         let passphrase = source_parent_key.rewrap_message_to(&link.passphrase, dest_parent_key)?;
-        let anonymous_signature = if link.signature_email.as_deref().is_none_or(str::is_empty) {
-            let plaintext = source_parent_key.decrypt_armored_message(&link.passphrase)?;
-            Some(signing_key.sign_detached(&plaintext)?)
-        } else {
-            None
-        };
+        let anonymous_signature =
+            anonymous_passphrase_signature(link, &source_parent_key, signing_key)?;
 
         let name = target_name.map_or(current_name.as_slice(), str::as_bytes);
         let encrypted_name = reencrypt_name(
@@ -678,6 +674,26 @@ impl ProtonDriveClient {
             current_name,
         })
     }
+}
+
+/// A signature over the node passphrase, for a node whose passphrase nobody
+/// signed, such as an upload through a public link. `None` for a signed node:
+/// the rewrap keeps the passphrase, so its signature stays valid, and the API
+/// rejects a second one.
+pub(super) fn anonymous_passphrase_signature(
+    link: &LinkDto,
+    parent_key: &PrivateKey,
+    signing_key: &PrivateKey,
+) -> Result<Option<String>> {
+    if link
+        .signature_email
+        .as_deref()
+        .is_some_and(|email| !email.is_empty())
+    {
+        return Ok(None);
+    }
+    let passphrase = parent_key.decrypt_armored_message(&link.passphrase)?;
+    Ok(Some(signing_key.sign_detached(&passphrase)?))
 }
 
 /// The next request's worth of moves, taken from the front of `queue`: at most

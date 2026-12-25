@@ -1,4 +1,4 @@
-//! A Proton server that is just enough for one account's My Files.
+//! A Proton server that is just enough for one account's My Files and Photos.
 //!
 //! It keeps what the client sends and hands it back, so all keys and content
 //! are real and only the network is made up: every answer waits for a round
@@ -14,10 +14,59 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use proton_sdk::crypto::GeneratedNodeKey;
+use proton_drive_rs::ProtonDriveClient;
+use proton_sdk::account::KeyPassphrases;
+use proton_sdk::config::ProtonClientConfiguration;
+use proton_sdk::crypto::{GeneratedNodeKey, generate_node_key};
+use proton_sdk::ids::{SessionId, UserId};
+use proton_sdk::session::{PasswordMode, ProtonApiSession, ResumeParameters};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+
+/// Without optimization the SDK's futures outgrow the stack of a test thread.
+pub fn run(test: impl Future<Output = ()> + Send + 'static) {
+    let work = move || {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        runtime.enable_all().build().unwrap().block_on(test);
+    };
+    let thread = std::thread::Builder::new().stack_size(16 << 20);
+    if let Err(panic) = thread.spawn(work).unwrap().join() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// A server on a network that takes no time, with the key of its account.
+pub async fn server() -> (Server, GeneratedNodeKey) {
+    let key = generate_node_key().unwrap();
+    let instant = Network {
+        round_trip: Duration::ZERO,
+        speed: None,
+        slow: None,
+    };
+    (Server::start(&key, instant).await, key)
+}
+
+/// A client with nothing cached, as after a start.
+pub fn client(server: &Server, key: &GeneratedNodeKey) -> ProtonDriveClient {
+    let session = ProtonApiSession::resume(
+        ProtonClientConfiguration::new("test@1.0").with_base_url(&server.base),
+        ResumeParameters {
+            session_id: SessionId::new("session"),
+            username: "user".into(),
+            user_id: UserId::new("user"),
+            access_token: "access".into(),
+            refresh_token: "refresh".into(),
+            scopes: Vec::new(),
+            is_waiting_for_second_factor_code: false,
+            password_mode: PasswordMode::Single,
+        },
+    )
+    .unwrap();
+    let mut passphrases = KeyPassphrases::new();
+    passphrases.insert("key", key.passphrase.clone());
+    ProtonDriveClient::with_key_passphrases(&session, passphrases)
+}
 
 /// The made-up network.
 #[derive(Clone, Copy)]
@@ -35,6 +84,10 @@ struct State {
     base: String,
     share: Option<Value>,
     root: Option<Value>,
+    photos_share: Option<Value>,
+    /// What each photo was last added to an album with, and the album.
+    album_entries: HashMap<String, (String, Value)>,
+    brought: Vec<Brought>,
     links: HashMap<String, Value>,
     children: HashMap<String, Vec<String>>,
     blocks: HashMap<String, BTreeMap<i64, String>>,
@@ -46,7 +99,26 @@ struct State {
     requests: BTreeMap<String, usize>,
 }
 
+/// A photo brought into the timeline: by a favorite, or by a copy.
+pub struct Brought {
+    pub sent: Value,
+    /// The new link, unless the photo was in the timeline already.
+    pub link: Option<String>,
+    pub related: Vec<String>,
+}
+
 impl State {
+    /// Put a copy of the link `id` under `parent`, with the name and passphrase
+    /// that `data` brings for it.
+    fn bring(&mut self, id: &str, parent: &str, data: &Value) -> String {
+        let new = self.id("link");
+        let mut node = self.links[id].clone();
+        node["Link"]["LinkID"] = new.clone().into();
+        rewrap(&mut node, parent, data);
+        self.links.insert(new.clone(), node);
+        new
+    }
+
     fn id(&mut self, kind: &str) -> String {
         self.next += 1;
         format!("{kind}{}", self.next)
@@ -95,6 +167,27 @@ impl Server {
     /// Forget the routes that a self-hosted server may not have.
     pub fn make_older(&self) {
         self.state.lock().unwrap().older = true;
+    }
+
+    /// Take a photo out of the timeline, so that it is only in the album it was
+    /// added to last.
+    pub fn leave_only_in_album(&self, link: &str) {
+        let mut state = self.state.lock().unwrap();
+        let (album, entry) = state.album_entries[link].clone();
+        rewrap(state.links.get_mut(link).unwrap(), &album, &entry);
+    }
+
+    /// As if nobody had signed the node's passphrase.
+    pub fn make_anonymous(&self, link: &str) {
+        let mut state = self.state.lock().unwrap();
+        let link = &mut state.links.get_mut(link).unwrap()["Link"];
+        link["SignatureEmail"] = Value::Null;
+        link["NodePassphraseSignature"] = Value::Null;
+    }
+
+    /// The favorites and photo copies since the last call.
+    pub fn take_brought(&self) -> Vec<Brought> {
+        std::mem::take(&mut self.state.lock().unwrap().brought)
     }
 
     pub fn set_network(&self, network: Network) {
@@ -259,7 +352,73 @@ fn answer(
             state.root = Some(root);
             json!({})
         }
-        ("POST", ["drive", "v2", "volumes", _, "links"]) => {
+        ("GET", ["drive", "v2", "shares", "photos"]) => match &state.photos_share {
+            Some(share) => json!({
+                "Volume": { "VolumeID": "photos" }, "Share": share, "Link": state.links["photos-root"],
+            }),
+            None => return not_found(),
+        },
+        ("GET", ["drive", "v2", "sharedwithme"]) => json!({ "Links": [], "More": false }),
+        ("POST", ["drive", "photos", "volumes"]) => {
+            let mut share = sent["Share"].clone();
+            share["ShareID"] = "photos-share".into();
+            state.photos_share = Some(share);
+            let root = &sent["Link"];
+            let root = json!({
+                "Link": link("photos-root", 1, Value::Null, &root["Name"], &root["NodeKey"],
+                    &root["NodePassphrase"], &root["NodePassphraseSignature"]),
+                "Folder": { "NodeHashKey": root["NodeHashKey"], "XAttr": null },
+            });
+            state.links.insert("photos-root".into(), root);
+            json!({})
+        }
+        ("POST", ["drive", "photos", "volumes", _, "albums"]) => {
+            let id = state.id("album");
+            let album = &sent["Link"];
+            let node = json!({
+                "Link": link(&id, 3, "photos-root".into(), &album["Name"], &album["NodeKey"],
+                    &album["NodePassphrase"], &album["NodePassphraseSignature"]),
+                "Album": { "NodeHashKey": album["NodeHashKey"], "XAttr": null },
+            });
+            state.links.insert(id.clone(), node);
+            json!({ "Album": { "Link": { "LinkID": id } } })
+        }
+        (
+            "POST",
+            [
+                "drive",
+                "photos",
+                "volumes",
+                _,
+                "albums",
+                album,
+                "add-multiple",
+            ],
+        ) => {
+            for entry in sent["AlbumData"].as_array().unwrap() {
+                let id = entry["LinkID"].as_str().unwrap().to_owned();
+                let entry = ((*album).to_owned(), entry.clone());
+                state.album_entries.insert(id, entry);
+            }
+            json!({ "Responses": [] })
+        }
+        ("POST", ["drive", "photos", "volumes", _, "links", id, "favorite"]) => {
+            let data = &sent["PhotoData"];
+            bring_photo(
+                state,
+                id,
+                "photos-root",
+                data,
+                &data["RelatedPhotos"],
+                &sent,
+            )
+        }
+        ("POST", ["drive", "volumes", _, "links", id, "copy"]) => {
+            let parent = sent["TargetParentLinkID"].as_str().unwrap();
+            let related = &sent["Photos"]["RelatedPhotos"];
+            bring_photo(state, id, parent, &sent, related, &sent)
+        }
+        ("POST", ["drive", "v2" | "photos", "volumes", _, "links"]) => {
             let asked = sent["LinkIDs"].as_array().unwrap();
             let found = asked.iter().filter_map(|id| state.links.get(id.as_str()?));
             json!({ "Links": found.cloned().collect::<Vec<_>>() })
@@ -346,6 +505,18 @@ fn answer(
                 "RevisionID": revision, "CreateTime": 1, "State": 1, "EncryptedSize": 0,
                 "SignatureEmail": sent["SignatureAddress"], "XAttr": sent["XAttr"],
             });
+            // A photo is a file with a second block that says so.
+            if let Some(main) = sent.get("Photo").filter(|photo| !photo.is_null()) {
+                let main = main["MainPhotoLinkID"].as_str();
+                let node = state.links.get_mut(*id).unwrap();
+                node["Photo"] = node["File"].clone();
+                node["Photo"]["RelatedPhotosLinkIDs"] = json!([]);
+                if let Some(main) = main {
+                    let photo = &mut state.links.get_mut(main).unwrap()["Photo"];
+                    let related = photo["RelatedPhotosLinkIDs"].as_array_mut().unwrap();
+                    related.push((*id).into());
+                }
+            }
             json!({})
         }
         (
@@ -383,6 +554,49 @@ fn answer(
     };
     reply["Code"] = 1000.into();
     ("200 OK", Arc::new(reply.to_string().into_bytes()), false)
+}
+
+/// Copy a photo and its related ones under `parent`. No `data` means that the
+/// photo stays where it is.
+fn bring_photo(
+    state: &mut State,
+    id: &str,
+    parent: &str,
+    data: &Value,
+    related: &Value,
+    sent: &Value,
+) -> Value {
+    let link = data["Name"]
+        .is_string()
+        .then(|| state.bring(id, parent, data));
+    let related: Vec<String> = related
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| state.bring(item["LinkID"].as_str().unwrap(), parent, item))
+        .collect();
+    let reply = json!({ "LinkID": link.as_deref().unwrap_or(id), "VolumeID": "photos" });
+    state.brought.push(Brought {
+        sent: sent.clone(),
+        link,
+        related,
+    });
+    reply
+}
+
+/// Move a node under `parent`, as a client re-encrypted it for that.
+fn rewrap(node: &mut Value, parent: &str, data: &Value) {
+    let link = &mut node["Link"];
+    link["ParentLinkID"] = parent.into();
+    for field in ["Name", "NameSignatureEmail", "NodePassphrase"] {
+        if data[field].is_string() {
+            link[field] = data[field].clone();
+        }
+    }
+    if data["NodePassphraseSignature"].is_string() {
+        link["NodePassphraseSignature"] = data["NodePassphraseSignature"].clone();
+        link["SignatureEmail"] = data["SignatureEmail"].clone();
+    }
 }
 
 fn not_found() -> (&'static str, Arc<Vec<u8>>, bool) {
