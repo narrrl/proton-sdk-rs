@@ -219,16 +219,19 @@ pub struct ShareInvitation {
 pub enum ExternalInvitationState {
     /// The invitee has not yet created a Proton account.
     Pending,
-    /// The invitee has registered; the invitation can be converted to a member.
+    /// The invitee has registered. An admin's client can now replace the
+    /// invitation by a real one, see
+    /// [`convert_external_invitations`](crate::ProtonDriveClient::convert_external_invitations).
     UserRegistered,
 }
 
 impl ExternalInvitationState {
-    /// Map the API's `State` number (`1` = pending, else user-registered).
+    /// Map the API's `State` number: `2` = registered, and like TS anything
+    /// else (`1` = pending, `4` = deleted) is pending.
     pub fn from_raw(state: i32) -> Self {
         match state {
-            1 => Self::Pending,
-            _ => Self::UserRegistered,
+            2 => Self::UserRegistered,
+            _ => Self::Pending,
         }
     }
 }
@@ -251,6 +254,52 @@ pub struct ExternalInvitation {
     pub invitation_time: i64,
     /// Whether the invitee has registered yet.
     pub state: ExternalInvitationState,
+}
+
+/// What [`convert_external_invitations`](crate::ProtonDriveClient::convert_external_invitations)
+/// did with the invitations of one node, by invitee email.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConvertedInvitations {
+    /// Replaced by a real invitation, which the invitee can accept.
+    pub converted: Vec<String>,
+    /// Revoked: the inviter is no longer an admin of the share, or did not sign
+    /// this invitation.
+    pub revoked: Vec<String>,
+    /// Left as they were, to be tried again: a key could not be looked up or a
+    /// request failed.
+    pub left: Vec<String>,
+}
+
+/// Why something shared is reported, see
+/// [`report_abuse`](crate::ProtonDriveClient::report_abuse). TS `AbuseCategory`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbuseCategory {
+    Spam,
+    Copyright,
+    ChildAbuse,
+    StolenData,
+    Malware,
+    NonConsensualIntimate,
+    Other,
+}
+
+impl AbuseCategory {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Spam => "spam",
+            Self::Copyright => "copyright",
+            Self::ChildAbuse => "child-abuse",
+            Self::StolenData => "stolen-data",
+            Self::Malware => "malware",
+            Self::NonConsensualIntimate => "non-consensual-intimate",
+            Self::Other => "other",
+        }
+    }
+
+    /// Whether Proton wants the reporter's own words for this category.
+    pub fn needs_message(self) -> bool {
+        matches!(self, Self::Copyright | Self::StolenData)
+    }
 }
 
 /// An invitation addressed to the current user (shared *with* me), pending
@@ -317,6 +366,21 @@ impl fmt::Debug for Bookmark {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_registered_invitee_counts_as_registered() {
+        for raw in [0, 1, 3, 4, 99] {
+            assert_ne!(
+                ExternalInvitationState::from_raw(raw),
+                ExternalInvitationState::UserRegistered,
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            ExternalInvitationState::from_raw(2),
+            ExternalInvitationState::UserRegistered
+        );
+    }
 
     #[test]
     fn debug_output_leaves_out_link_secrets() {

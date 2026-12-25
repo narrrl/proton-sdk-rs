@@ -165,7 +165,7 @@ impl ProtonDriveClient {
                         block_sizes: None,
                         digests: None,
                     },
-                    location: None,
+                    ..ExtendedAttributes::default()
                 };
                 let xattr_json = serde_json::to_vec(&xattr).map_err(|e| {
                     ProtonError::invalid_operation(format!("serialize folder xattr: {e}"))

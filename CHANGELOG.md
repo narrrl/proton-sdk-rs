@@ -9,8 +9,42 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+## [0.19.0] — 2026-12-25
+
+### Added
+
+- **External invitations are converted once the invitee joins Proton.**
+  `convert_external_invitations(node)` checks who signed each invitation, then invites
+  the new account, or revokes an invitation that nobody allowed to share had made.
+  `EventManager` does this on its own. Anyone else who polls gets
+  `DriveEvent::ExternalInvitationsConvertible` and has to call it.
+- **Account events.** `enumerate_account_events` reports `SharedWithMeUpdated` when
+  something was shared with the account or taken back.
+- **Size, length and orientation of photos and videos**: `PhotoProperties::media`, and
+  `PhotoUploadMetadata::media` for uploads.
+- `resend_invitation_email`, `resend_external_invitation_email` and
+  `update_external_invitation_role`.
+- `report_abuse` for shared items, and `check_hashes` on a public link, which asks Proton
+  whether files are known malware.
+- `AccountClient::fetch_public_keys` asks the server past the cache, and tells an address
+  without a Proton account from a request that failed.
+- **`enumerate_thumbnails_with`** hands over each thumbnail of a batch as it arrives, for
+  Drive and Photos. `FileThumbnail::missing` tells a file without a thumbnail from a
+  request that failed. A server without the batch endpoint is asked file by file.
+
 ### Changed
 
+- **Opening a large file lists its first and its last page of blocks**, not all of them. The
+  other pages, 50 blocks (200 MB) each, are listed when they are read, and an expired
+  address lists its own page again. A 40 GB file took about 200 requests before the first
+  byte. Files whose attributes do not fit the block table are still listed whole.
+- **Thumbnails, revision attributes and the content key of a file cost one page** of the
+  block table, not the whole table.
+- **Nodes from many folders cost requests by depth, not by folder.** Missing parent folders
+  are fetched together, one level at a time.
+- **Node keys for AEAD files open about 1,000 times faster.** They were locked with Argon2
+  over 64 MiB, about 160 ms for every reader; now the lock is the web client's. Their
+  passphrase is 32 random bytes, so a slow lock protects nothing.
 - **Uploads keep their upload window full.** A block starts as soon as an earlier
   one is stored, and the next upload targets are requested before they are needed.
   Until now one slow block held up the whole next batch.
@@ -23,6 +57,25 @@ This file starts after 0.9.2; earlier changes are in the git history.
   a thumbnail batch.
 - **One request per author.** Keys unlocked side by side share the lookup of an
   author's public keys.
+- **A rate limit holds every request of its route.** A 429 with `Retry-After` used to stop
+  only the request it answered; the others ran into the same limit one by one.
+
+### Fixed
+
+- **Lost access to a volume is reported as `ScopeAccessLost`.** It was an ordinary error, so
+  a poller tried again forever. `EventManager::run` now ends.
+- **A failed key lookup is no longer remembered as "no keys".** Inviting a Proton user after
+  one could send an invitation for people without an account. Checking signatures waits a
+  minute before it asks again, so a listing does not ask once per file.
+- **Only a registered invitee counts as registered.** `ExternalInvitationState` took deleted
+  and unknown states for it, too.
+
+### Breaking
+
+- `DriveEvent` has the new variant `ExternalInvitationsConvertible`.
+- `PhotoProperties` and `PhotoUploadMetadata` have the new field `media`, and
+  `FileThumbnail` has `missing`.
+- `EventManager::run` returns once access to its volume is lost.
 
 ## [0.18.1] — 2026-12-24
 

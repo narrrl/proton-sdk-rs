@@ -53,7 +53,7 @@ use proton_sdk::telemetry::{NoopTelemetry, Telemetry};
 
 use crate::client::{
     BlockPipeline, DEFAULT_MAX_INFLIGHT_BLOCKS, MAX_BATCH_COUNT, MAX_CONCURRENT_DETAIL_FETCHES,
-    MAX_THUMBNAIL_IDS_PER_REQUEST, RevisionDraft, aggregate_outcomes, hmac_sha256,
+    MAX_THUMBNAIL_IDS_PER_REQUEST, PhotoClaims, RevisionDraft, aggregate_outcomes, hmac_sha256,
     parse_public_link_url, reencrypt_name, validate_node_name,
 };
 use crate::crypto::{decrypt_extended_attributes_unverified, decrypt_link, decrypt_link_blocking};
@@ -63,10 +63,11 @@ use crate::crypto::{decrypt_extended_attributes_unverified, decrypt_link, decryp
 const MAX_CONCURRENT_NODE_BUILDS: usize = 8;
 use crate::dtos::{
     AggregateLinksResponse, FileCreationRequest, FileCreationResponse, FileDto,
-    FolderChildrenResponse, FolderCreationRequest, FolderCreationResponse, LinkDetailsDto,
-    LinkDetailsRequest, LinkDetailsResponse, LinkType, MultipleLinksRequest, PublicLinkAuthRequest,
-    PublicLinkAuthResponse, PublicLinkInfoResponse, RenameLinkRequest, RevisionCreationRequest,
-    RevisionCreationResponse, ThumbnailBlockListRequest, ThumbnailBlockListResponse,
+    FolderChildrenResponse, FolderCreationRequest, FolderCreationResponse, HashCheckRequest,
+    HashCheckResponse, LinkDetailsDto, LinkDetailsRequest, LinkDetailsResponse, LinkType,
+    MultipleLinksRequest, PublicLinkAuthRequest, PublicLinkAuthResponse, PublicLinkInfoResponse,
+    RenameLinkRequest, RevisionCreationRequest, RevisionCreationResponse,
+    ThumbnailBlockListRequest, ThumbnailBlockListResponse,
 };
 use crate::node::{FileThumbnail, Node, NodeKind, RevisionState, Thumbnail, ThumbnailType};
 use crate::revision::{
@@ -81,6 +82,17 @@ use crate::transport::{BlockSession, RevisionTransport, rank_block_sizes};
 /// [`MAX_CONCURRENT_DETAIL_FETCHES`] detail batches, so this multiplies the
 /// requests in flight; six keeps them in the low tens.
 const MAX_CONCURRENT_FOLDER_LISTINGS: usize = 6;
+
+/// What Proton says about one file's hash, see
+/// [`check_hashes`](ProtonDrivePublicLinkClient::check_hashes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HashVerdict {
+    Safe,
+    /// The hash is in Proton's malware database.
+    Malware,
+    /// The file could not be checked; the server's message for the user.
+    Unknown(String),
+}
 
 /// Link metadata readable before authenticating, from `GET urls/{token}/info`.
 ///
@@ -928,10 +940,11 @@ impl ProtonDrivePublicLinkClient {
             .node_key;
         let content_key = self.content_key(&details, &node_key)?;
 
-        let (revision, blocks) = self
+        let mut revision = self
             .transport
-            .list_blocks(&uid.volume_id, &uid.link_id, &revision_id)
+            .block_page(&uid.volume_id, &uid.link_id, &revision_id, 0)
             .await?;
+        let first_page = std::mem::take(&mut revision.blocks);
 
         // Prefer the revision's own extended attributes. Fall back to the copy
         // the link-details response above already delivered for the *active*
@@ -954,7 +967,17 @@ impl ProtonDrivePublicLinkClient {
             }
         });
 
-        let block_sizes = rank_block_sizes(common.as_ref(), &revision_id, blocks.len())?;
+        let (blocks, block_count) = self
+            .transport
+            .reader_blocks(
+                &uid.volume_id,
+                &uid.link_id,
+                &revision_id,
+                first_page,
+                common.as_ref(),
+            )
+            .await?;
+        let block_sizes = rank_block_sizes(common.as_ref(), &revision_id, block_count)?;
 
         Ok(RevisionReader::new(
             self.transport.clone(),
@@ -1017,6 +1040,36 @@ impl ProtonDrivePublicLinkClient {
         Ok(Some(content_key.decrypt_thumbnail(&ciphertext)?))
     }
 
+    /// Ask Proton which of these files its malware database knows.
+    ///
+    /// `hashes` are SHA-1 digests in lowercase hex, as
+    /// [`NodeKind::File::content_sha1`](crate::NodeKind::File) has them. Each
+    /// hash the server answered for comes back with its verdict; one it left
+    /// out is missing. Asking tells Proton the digests of the files, which it
+    /// otherwise never sees, so ask only when the user wants the check.
+    /// Mirrors TS `scanHashes` (`POST urls/{token}/security`).
+    pub async fn check_hashes(&self, hashes: &[String]) -> Result<HashMap<String, HashVerdict>> {
+        let path = format!("urls/{}/security", self.session.credentials.token);
+        let response: HashCheckResponse = self
+            .transport
+            .post_query(&path, &HashCheckRequest { hashes })
+            .await?;
+        let results = response.results.into_iter().map(|result| {
+            let verdict = if result.safe {
+                HashVerdict::Safe
+            } else {
+                HashVerdict::Malware
+            };
+            (result.hash, verdict)
+        });
+        let errors = response
+            .errors
+            .into_iter()
+            .map(|error| (error.hash, HashVerdict::Unknown(error.error)));
+        // A result wins over an error for the same hash.
+        Ok(errors.chain(results).collect())
+    }
+
     /// Batch-download the thumbnails of `uids`.
     ///
     /// The shape a poster wall wants: block ids are resolved in batches of up to
@@ -1041,12 +1094,7 @@ impl ProtonDrivePublicLinkClient {
                     Ok((content_key, Some(id))) => {
                         targets.insert(id, (uid, content_key));
                     }
-                    Ok((_, None)) => results.push(FileThumbnail::err(
-                        uid.clone(),
-                        ProtonError::invalid_operation(format!(
-                            "node {uid} has no thumbnail of the requested type"
-                        )),
-                    )),
+                    Ok((_, None)) => results.push(FileThumbnail::missing(uid)),
                     Err(e) => results.push(FileThumbnail::err(uid, e)),
                 }
             }
@@ -1162,9 +1210,9 @@ impl ProtonDrivePublicLinkClient {
         let content_key = self.content_key(&details, &node_key)?;
 
         // The thumbnail headers ride along with the revision's block listing.
-        let (revision, _blocks) = self
+        let revision = self
             .transport
-            .list_blocks(&uid.volume_id, &uid.link_id, &revision_id)
+            .block_page(&uid.volume_id, &uid.link_id, &revision_id, 0)
             .await?;
         let wanted = thumbnail_type.as_i32();
         let thumbnail_id = revision
@@ -1735,7 +1783,9 @@ impl ProtonDrivePublicLinkClient {
             block_slots: self.transport.block_slots(),
         };
         let written = pipeline.write_blocks(draft, reader, thumbnails).await?;
-        pipeline.seal(draft, &written, None, None, None).await
+        pipeline
+            .seal(draft, &written, None, None, PhotoClaims::default())
+            .await
     }
 }
 

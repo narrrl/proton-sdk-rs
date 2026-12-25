@@ -23,11 +23,11 @@ use super::upload::read_full_block;
 use super::upload_drafts::RevisionDraft;
 use crate::dtos::{
     BlockCreationRequest, BlockUploadPreparationRequest, BlockUploadPreparationResponse,
-    BlockUploadTarget, BlockVerificationInputResponse, BlockVerifier, CommonExtendedAttributes,
-    ExtendedAttributes, FileContentDigests, LocationExtendedAttributes, PhotosAttributesDto,
-    RevisionUpdateRequest, ThumbnailCreationRequest,
+    BlockUploadTarget, BlockVerificationInputResponse, BlockVerifier, CameraExtendedAttributes,
+    CommonExtendedAttributes, ExtendedAttributes, FileContentDigests, LocationExtendedAttributes,
+    MediaExtendedAttributes, PhotosAttributesDto, RevisionUpdateRequest, ThumbnailCreationRequest,
 };
-use crate::node::{PhotoLocation, Thumbnail};
+use crate::node::{PhotoLocation, PhotoMedia, Thumbnail};
 use crate::timestamp::{ModificationTime, format_modification_time};
 use crate::transport::DEFAULT_BLOCK_SIZE;
 
@@ -141,6 +141,35 @@ impl UploadContext {
     }
 }
 
+/// What a photo upload adds to the extended attributes of any other file.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PhotoClaims {
+    pub(crate) location: Option<PhotoLocation>,
+    pub(crate) media: Option<PhotoMedia>,
+}
+
+impl PhotoClaims {
+    /// The attributes with these claims and nothing under `Common`.
+    pub(crate) fn into_attributes(self) -> ExtendedAttributes {
+        ExtendedAttributes {
+            common: CommonExtendedAttributes::default(),
+            location: self.location.map(|location| LocationExtendedAttributes {
+                latitude: location.latitude,
+                longitude: location.longitude,
+            }),
+            media: self.media.map(|media| MediaExtendedAttributes {
+                width: media.width,
+                height: media.height,
+                duration: media.duration,
+            }),
+            camera: self
+                .media
+                .and_then(|media| media.orientation)
+                .map(|orientation| CameraExtendedAttributes { orientation }),
+        }
+    }
+}
+
 /// Encrypts, stores and seals revision content over one HTTP client.
 ///
 /// Holds nothing tied to an account, so both [`ProtonDriveClient`] and a
@@ -161,7 +190,7 @@ impl BlockPipeline {
         written: &BlockWriteResult,
         modification_time: Option<ModificationTime>,
         photos_attributes: Option<PhotosAttributesDto>,
-        location: Option<PhotoLocation>,
+        claims: PhotoClaims,
     ) -> Result<()> {
         let manifest_signature = draft.signing_key.sign_detached(&written.manifest)?;
 
@@ -174,10 +203,7 @@ impl BlockPipeline {
                     sha1: written.sha1_hex.clone(),
                 }),
             },
-            location: location.map(|location| LocationExtendedAttributes {
-                latitude: location.latitude,
-                longitude: location.longitude,
-            }),
+            ..claims.into_attributes()
         };
         let xattr_json = serde_json::to_vec(&extended_attributes)
             .map_err(|e| ProtonError::invalid_operation(format!("serialize xattr: {e}")))?;

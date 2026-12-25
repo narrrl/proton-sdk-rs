@@ -13,6 +13,7 @@ use pgp::composed::{
     ArmorOptions, DetachedSignature, EncryptionCaps, KeyType, MessageBuilder,
     SecretKeyParamsBuilder, SignedPublicKey, SignedSecretKey, SubkeyParamsBuilder,
 };
+use pgp::crypto::aead::AeadAlgorithm;
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::sym::SymmetricKeyAlgorithm;
 use pgp::packet::{Notation, SignatureConfig, SignatureType, Subpacket, SubpacketData};
@@ -126,7 +127,7 @@ pub fn generate_node_key_aead() -> Result<GeneratedNodeKey, CryptoError> {
     generate_node_key_versioned(KeyVersion::V6)
 }
 
-/// How many bytes the S2K of a v4 node key hashes, as the coded count of
+/// How many bytes the S2K of a node key hashes, as the coded count of
 /// RFC 9580 §3.7.1.3: 65,536.
 ///
 /// The count slows down guessing a passphrase that a person chose. A node key's
@@ -135,12 +136,24 @@ pub fn generate_node_key_aead() -> Result<GeneratedNodeKey, CryptoError> {
 /// this count (`PrivateKey.Encrypt`); rPGP's default is 256 times as large.
 const NODE_KEY_S2K_COUNT: u8 = 96;
 
-/// The lock of a new node key, with its own salt and IV.
+/// The lock of a new node key, with its own salt and IV or nonce.
+///
+/// A v6 key is sealed with an AEAD, as RFC 9580 has it, behind the same cheap
+/// S2K: the lock Proton's web client puts on the keys of AEAD files. rPGP's
+/// default there is Argon2 with 64 MiB, which would cost every reader about
+/// 160 ms and that memory per file.
 fn node_key_lock(rng: &mut rand::rngs::ThreadRng, version: KeyVersion) -> S2kParams {
-    if version != KeyVersion::V4 {
-        return S2kParams::new_default(rng, version);
-    }
     let sym_alg = SymmetricKeyAlgorithm::AES256;
+    if version == KeyVersion::V6 {
+        let mut nonce = vec![0u8; 15];
+        rng.fill_bytes(&mut nonce);
+        return S2kParams::Aead {
+            sym_alg,
+            aead_mode: AeadAlgorithm::Ocb,
+            s2k: StringToKey::new_iterated(rng, HashAlgorithm::Sha256, NODE_KEY_S2K_COUNT),
+            nonce: nonce.into(),
+        };
+    }
     let mut iv = vec![0u8; sym_alg.block_size()];
     rng.fill_bytes(&mut iv);
     S2kParams::Cfb {
@@ -614,7 +627,8 @@ pub fn accept_invitation(
 /// The invitee has no Proton key to encrypt the share session key to, so instead
 /// the inviter signs the payload `"{invitee_email}|{base64(share session key)}"`
 /// under the `drive.share-member.external-invitation` context. When the invitee
-/// later signs up, the server can bind the pending invitation to their new key.
+/// later signs up, a client of the share's admin checks this signature and
+/// replaces the invitation by one encrypted to their new key.
 /// Returns the base64 signature the external-invitations endpoint expects.
 /// Mirrors JS `encryptExternalInvitation`.
 pub fn encrypt_external_invitation(
@@ -622,16 +636,41 @@ pub fn encrypt_external_invitation(
     inviter_key: &PrivateKey,
     invitee_email: &str,
 ) -> Result<String, CryptoError> {
-    let payload = format!(
-        "{invitee_email}|{}",
-        BASE64.encode(share_session_key.export()?)
-    );
+    let payload = external_invitation_payload(share_session_key, invitee_email)?;
     let signature = sign_detached_binary_with_context(
         inviter_key,
         payload.as_bytes(),
         SHARING_EXTERNAL_INVITATION_CONTEXT,
     )?;
     Ok(BASE64.encode(&signature))
+}
+
+/// Check the signature [`encrypt_external_invitation`] made, against the
+/// inviter's keys in `ring`. Mirrors JS `verifyExternalInvitation`.
+pub fn verify_external_invitation(
+    share_session_key: &super::content::ContentKey,
+    invitee_email: &str,
+    signature: &str,
+    ring: &super::VerificationKeyRing,
+) -> Result<super::VerificationStatus, CryptoError> {
+    let payload = external_invitation_payload(share_session_key, invitee_email)?;
+    Ok(super::verify_detached_with_context(
+        signature,
+        payload.as_bytes(),
+        ring,
+        SHARING_EXTERNAL_INVITATION_CONTEXT,
+    ))
+}
+
+/// What the inviter signs for an invitee without a Proton key.
+fn external_invitation_payload(
+    share_session_key: &super::content::ContentKey,
+    invitee_email: &str,
+) -> Result<String, CryptoError> {
+    Ok(format!(
+        "{invitee_email}|{}",
+        BASE64.encode(share_session_key.export()?)
+    ))
 }
 
 /// Inline encrypt-and-sign against a selected recipient public key.
@@ -708,6 +747,73 @@ mod tests {
             salts.push(*salt);
         }
         assert_ne!(salts[0], salts[1], "each half has a salt of its own");
+    }
+
+    #[test]
+    fn a_node_key_for_aead_files_opens_without_argon2() {
+        use pgp::types::SecretParams;
+
+        let generated = generate_node_key_aead().unwrap();
+        let (key, _) = <SignedSecretKey as pgp::composed::Deserializable>::from_string(
+            &generated.locked_armored,
+        )
+        .unwrap();
+        for params in [
+            key.primary_key.secret_params(),
+            key.secret_subkeys[0].key.secret_params(),
+        ] {
+            let SecretParams::Encrypted(locked) = params else {
+                panic!("a node key leaves this computer locked");
+            };
+            assert!(matches!(
+                locked.string_to_key_params(),
+                S2kParams::Aead {
+                    s2k: StringToKey::IteratedAndSalted {
+                        count: NODE_KEY_S2K_COUNT,
+                        ..
+                    },
+                    ..
+                }
+            ));
+        }
+        PrivateKey::from_armored(&generated.locked_armored, &generated.passphrase).unwrap();
+        assert!(PrivateKey::from_armored(&generated.locked_armored, b"wrong").is_err());
+    }
+
+    #[test]
+    fn an_external_invitation_is_bound_to_its_invitee_share_and_inviter() {
+        use crate::crypto::{ContentKey, VerificationKeyRing, VerificationStatus};
+
+        let inviter = generate_node_key().unwrap();
+        let other = generate_node_key().unwrap();
+        let share = ContentKey::generate();
+        let ring = VerificationKeyRing::from_private(&inviter.key);
+        let signature =
+            encrypt_external_invitation(&share, &inviter.key, "new@example.com").unwrap();
+        let check = |share: &ContentKey, email: &str, ring: &VerificationKeyRing| {
+            verify_external_invitation(share, email, &signature, ring).unwrap()
+        };
+
+        assert_eq!(
+            check(&share, "new@example.com", &ring),
+            VerificationStatus::Ok
+        );
+        assert_eq!(
+            check(&share, "other@example.com", &ring),
+            VerificationStatus::Failed
+        );
+        assert_eq!(
+            check(&ContentKey::generate(), "new@example.com", &ring),
+            VerificationStatus::Failed
+        );
+        assert_eq!(
+            check(
+                &share,
+                "new@example.com",
+                &VerificationKeyRing::from_private(&other.key)
+            ),
+            VerificationStatus::Failed
+        );
     }
 
     #[test]

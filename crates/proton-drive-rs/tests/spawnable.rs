@@ -217,3 +217,38 @@ fn enumerate_folder_children_light_is_spawnable(
 ) -> JoinHandle<proton_sdk::error::Result<Vec<proton_drive_rs::Node>>> {
     tokio::spawn(async move { client.enumerate_folder_children_light(&folder).await })
 }
+
+/// The poll loop converts invitations on its own, so both run in a task.
+fn event_manager_is_spawnable(manager: proton_drive_rs::EventManager) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        manager.run().await;
+    })
+}
+
+fn convert_external_invitations_is_spawnable(
+    client: ProtonDriveClient,
+    uid: NodeUid,
+) -> JoinHandle<proton_sdk::error::Result<proton_drive_rs::ConvertedInvitations>> {
+    tokio::spawn(async move { client.convert_external_invitations(&uid).await })
+}
+
+fn enumerate_account_events_is_spawnable(
+    client: ProtonDriveClient,
+) -> JoinHandle<proton_sdk::error::Result<Vec<proton_drive_rs::DriveEvent>>> {
+    tokio::spawn(async move { client.enumerate_account_events(None).await })
+}
+
+/// `enumerate_thumbnails_with` inside a spawned task, sending each on.
+fn enumerate_thumbnails_with_is_spawnable(
+    client: ProtonDriveClient,
+    uids: Vec<NodeUid>,
+    found: std::sync::mpsc::Sender<proton_drive_rs::FileThumbnail>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        client
+            .enumerate_thumbnails_with(&uids, proton_drive_rs::ThumbnailType::Thumbnail, |t| {
+                let _ = found.send(t);
+            })
+            .await
+    })
+}

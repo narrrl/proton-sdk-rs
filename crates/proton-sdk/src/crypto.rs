@@ -21,7 +21,7 @@ pub use encrypt::{
     GeneratedNodeKey, SHARING_INVITER_CONTEXT, SHARING_MEMBER_CONTEXT, StandardShareMaterial,
     VolumeCreationMaterial, accept_invitation, build_standard_share_material,
     build_volume_creation_material, encrypt_external_invitation, encrypt_invitation,
-    generate_node_hash_key, generate_node_key, generate_node_key_aead,
+    generate_node_hash_key, generate_node_key, generate_node_key_aead, verify_external_invitation,
 };
 pub use errors::CryptoError;
 pub use keys::{PrivateKey, decrypt_armored_with_keys, key_ids};

@@ -61,8 +61,8 @@ pub use event_manager::{
 pub use events::{DriveEvent, DriveEventScopeId};
 pub use node::{
     AlbumProperties, AvailableNameTarget, FileThumbnail, FolderSize, Node, NodeKind, NodeMoveItem,
-    PhotoLocation, PhotoProperties, RecentlyAccessedReportItem, RevisionState, Thumbnail,
-    ThumbnailType, TrashedNode,
+    PhotoLocation, PhotoMedia, PhotoProperties, RecentlyAccessedReportItem, RevisionState,
+    Thumbnail, ThumbnailType, TrashedNode,
 };
 pub use photos::{
     AlbumItem, PhotoDuplicateMatch, PhotoDuplicateMatchType, PhotoDuplicateQuery,
@@ -71,11 +71,12 @@ pub use photos::{
 };
 pub use proton_sdk::account::KeySalt;
 pub use proton_sdk::cache::{CacheRepository, EncryptedCacheRepository, InMemoryCacheRepository};
-pub use public_link::{ProtonDrivePublicLinkClient, PublicLinkInfo};
+pub use public_link::{HashVerdict, ProtonDrivePublicLinkClient, PublicLinkInfo};
 pub use revision::{Revision, RevisionReader};
 pub use sharing::{
-    Bookmark, ExternalInvitation, ExternalInvitationState, IncomingInvitation, MemberRole,
-    PublicLink, ShareInvitation, ShareMember, ShareMembership, SharedWithMeItem,
+    AbuseCategory, Bookmark, ConvertedInvitations, ExternalInvitation, ExternalInvitationState,
+    IncomingInvitation, MemberRole, PublicLink, ShareInvitation, ShareMember, ShareMembership,
+    SharedWithMeItem,
 };
 pub use timestamp::ModificationTime;
 

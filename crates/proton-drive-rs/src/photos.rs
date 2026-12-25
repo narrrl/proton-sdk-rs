@@ -23,8 +23,8 @@ use crate::client::ProtonDriveClient;
 use crate::dtos::ShareTargetType;
 use crate::events::{DriveEvent, DriveEventScopeId};
 use crate::node::{
-    FileThumbnail, Node, PhotoLocation, RecentlyAccessedReportItem, Thumbnail, ThumbnailType,
-    TrashedNode,
+    FileThumbnail, Node, PhotoLocation, PhotoMedia, RecentlyAccessedReportItem, Thumbnail,
+    ThumbnailType, TrashedNode,
 };
 use crate::sharing::IncomingInvitation;
 
@@ -181,6 +181,10 @@ pub struct PhotoUploadMetadata {
     /// attributes. Build it with [`PhotoLocation::from_claimed`], which
     /// rejects positions off the globe.
     pub location: Option<PhotoLocation>,
+    /// Size and length, written beside the location. Other clients lay the
+    /// photo out from it before they have its thumbnail. Give the sides as
+    /// stored and the orientation with them.
+    pub media: Option<PhotoMedia>,
     /// Replace an unsealed draft of the same name left by *any* client, not
     /// only by this session. A committed photo of that name is never touched.
     ///
@@ -387,6 +391,20 @@ impl ProtonPhotosClient {
         self.drive
             .enumerate_thumbnails_ctx(uids, thumbnail_type, true)
             .await
+    }
+
+    /// As [`enumerate_thumbnails`](Self::enumerate_thumbnails), but hands each
+    /// thumbnail to `each` as it arrives. See
+    /// [`ProtonDriveClient::enumerate_thumbnails_with`].
+    pub async fn enumerate_thumbnails_with(
+        &self,
+        uids: &[NodeUid],
+        thumbnail_type: ThumbnailType,
+        each: impl FnMut(FileThumbnail) + Send,
+    ) {
+        self.drive
+            .enumerate_thumbnails_with_ctx(uids, thumbnail_type, true, each)
+            .await;
     }
 
     /// Find active photos with the same name and plaintext SHA-1 digest.

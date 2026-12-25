@@ -18,6 +18,8 @@ mod photos;
 mod public_links;
 mod revisions;
 mod sharing;
+#[cfg(test)]
+pub(crate) mod test_server;
 mod thumbnails;
 mod trash;
 mod upload;
@@ -31,7 +33,7 @@ pub(crate) use nodes::{reencrypt_name, validate_node_name};
 pub use public_links::parse_public_link_url;
 pub(crate) use thumbnails::MAX_THUMBNAIL_IDS_PER_REQUEST;
 pub use upload::{RevisionUpload, SealedUpload};
-pub(crate) use upload_blocks::BlockPipeline;
+pub(crate) use upload_blocks::{BlockPipeline, PhotoClaims};
 pub(crate) use upload_drafts::RevisionDraft;
 
 use keys::ParentKeyId;

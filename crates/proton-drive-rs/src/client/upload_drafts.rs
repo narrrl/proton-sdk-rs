@@ -7,7 +7,7 @@ use proton_sdk::crypto::{ContentKey, PrivateKey, generate_node_key, generate_nod
 use proton_sdk::error::{ProtonError, Result};
 use proton_sdk::ids::{AddressId, LinkId, NodeUid, VolumeId};
 
-use super::upload_blocks::BlockWriteResult;
+use super::upload_blocks::{BlockWriteResult, PhotoClaims};
 use super::{ProtonDriveClient, hmac_sha256};
 use crate::crypto::decrypt_link_blocking;
 use crate::dtos::{
@@ -15,7 +15,6 @@ use crate::dtos::{
     MultipleLinksRequest, PhotosAttributesDto, RevisionConflict, RevisionCreationRequest,
     RevisionCreationResponse,
 };
-use crate::node::PhotoLocation;
 use crate::timestamp::ModificationTime;
 
 /// What a fresh-file draft should describe: where it goes, what it claims to
@@ -371,16 +370,10 @@ impl ProtonDriveClient {
         written: &BlockWriteResult,
         modification_time: Option<ModificationTime>,
         photos_attributes: Option<PhotosAttributesDto>,
-        location: Option<PhotoLocation>,
+        claims: PhotoClaims,
     ) -> Result<()> {
         self.block_pipeline()
-            .seal(
-                draft,
-                written,
-                modification_time,
-                photos_attributes,
-                location,
-            )
+            .seal(draft, written, modification_time, photos_attributes, claims)
             .await?;
         // The cached node still names the revision this one replaced, and a
         // read served from it reported that as active until an event came in.

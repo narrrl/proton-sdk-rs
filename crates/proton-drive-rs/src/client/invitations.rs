@@ -1,20 +1,28 @@
 //! Invitations to a share, sent and received.
 
-use proton_sdk::crypto::{PrivateKey, accept_invitation, encrypt_external_invitation};
+use std::collections::HashSet;
+
+use proton_sdk::crypto::{
+    ContentKey, PrivateKey, VerificationKeyRing, VerificationStatus, accept_invitation,
+    encrypt_external_invitation, encrypt_invitation, verify_external_invitation,
+};
 use proton_sdk::error::{ProtonError, Result};
 use proton_sdk::ids::{LinkId, NodeUid, ShareId, VolumeId};
 use proton_sdk::telemetry::TelemetryExt;
 
 use super::ProtonDriveClient;
+use crate::crypto::decrypt_link_blocking;
 use crate::dtos::{
     AcceptInvitationRequest, ExternalInvitationDto, ExternalInvitationResponseDto,
     ExternalInvitationsResponse, InvitationDetailsResponse, InvitationListItemDto,
     InvitationsListResponse, InviteEmailDetailsDto, InviteExternalUserRequest,
-    InviteExternalUserResponse, ShareInvitationDto, ShareInvitationsResponse, ShareTargetType,
-    UpdatePermissionsRequest, UserLinkAccessResponse,
+    InviteExternalUserResponse, InviteProtonUserInvitationDto, InviteProtonUserRequest,
+    InviteProtonUserResponse, ShareInvitationDto, ShareInvitationsResponse, ShareResponse,
+    ShareTargetType, UpdatePermissionsRequest, UserLinkAccessResponse,
 };
 use crate::sharing::{
-    ExternalInvitation, ExternalInvitationState, IncomingInvitation, MemberRole, ShareInvitation,
+    ConvertedInvitations, ExternalInvitation, ExternalInvitationState, IncomingInvitation,
+    MemberRole, ShareInvitation,
 };
 
 impl ProtonDriveClient {
@@ -60,6 +68,17 @@ impl ProtonDriveClient {
             invitation.share_id, invitation.invitation_id
         );
         let _: proton_sdk::api::ApiResponse = self.http.delete(&path).await?;
+        Ok(())
+    }
+
+    /// Send the invitation email again
+    /// (`POST v2/shares/{sid}/invitations/{iid}/sendemail`).
+    pub async fn resend_invitation_email(&self, invitation: &ShareInvitation) -> Result<()> {
+        let path = format!(
+            "v2/shares/{}/invitations/{}/sendemail",
+            invitation.share_id, invitation.invitation_id
+        );
+        let _: proton_sdk::api::ApiResponse = self.http.post(&path, &serde_json::json!({})).await?;
         Ok(())
     }
 
@@ -211,7 +230,9 @@ impl ProtonDriveClient {
         for (email, role) in invitees {
             // A Proton account exposes at least one public key; an address with
             // none is external and cannot receive an encrypted key packet.
-            if self.account.public_keys(email).await.is_empty() {
+            // Asked anew: somebody who had no account a while ago may have one
+            // now, and a lookup that failed says nothing about it.
+            if self.account.fetch_public_keys(email).await?.is_empty() {
                 external.push((email.clone(), *role));
             } else {
                 proton.push((email.clone(), *role));
@@ -237,8 +258,10 @@ impl ProtonDriveClient {
     ///
     /// The invitees have no Proton keys, so each gets an external invitation: the
     /// inviter signs `"{email}|{base64(share session key)}"` under the external
-    /// context. When an invitee later signs up, the server converts the pending
-    /// invitation to a normal membership. Skips anyone already invited (Proton or
+    /// context. When an invitee later signs up, the event feed says so with
+    /// [`ExternalInvitationsConvertible`](crate::DriveEvent::ExternalInvitationsConvertible),
+    /// and [`convert_external_invitations`](Self::convert_external_invitations)
+    /// has to replace the invitation by a normal one. Skips anyone already invited (Proton or
     /// external) or already a member. Returns the freshly created invitations.
     pub async fn invite_external_users(
         &self,
@@ -329,6 +352,207 @@ impl ProtonDriveClient {
             invitation.share_id, invitation.invitation_id
         );
         let _: proton_sdk::api::ApiResponse = self.http.delete(&path).await?;
+        Ok(())
+    }
+
+    /// Change a pending external invitation's role
+    /// (`PUT v2/shares/{sid}/external-invitations/{iid}`).
+    pub async fn update_external_invitation_role(
+        &self,
+        invitation: &ExternalInvitation,
+        role: MemberRole,
+    ) -> Result<()> {
+        let permissions = role.to_permissions().ok_or_else(|| {
+            ProtonError::invalid_operation("cannot set an invitation to the inherited role")
+        })?;
+        let path = format!(
+            "v2/shares/{}/external-invitations/{}",
+            invitation.share_id, invitation.invitation_id
+        );
+        let _: proton_sdk::api::ApiResponse = self
+            .http
+            .put(&path, &UpdatePermissionsRequest { permissions })
+            .await?;
+        Ok(())
+    }
+
+    /// Send the email of an external invitation again
+    /// (`POST v2/shares/{sid}/external-invitations/{iid}/sendemail`).
+    pub async fn resend_external_invitation_email(
+        &self,
+        invitation: &ExternalInvitation,
+    ) -> Result<()> {
+        let path = format!(
+            "v2/shares/{}/external-invitations/{}/sendemail",
+            invitation.share_id, invitation.invitation_id
+        );
+        let _: proton_sdk::api::ApiResponse = self.http.post(&path, &serde_json::json!({})).await?;
+        Ok(())
+    }
+
+    /// Replace the external invitations on `uid` whose invitee has registered
+    /// by real ones, encrypted to the invitee's new key.
+    ///
+    /// Until an admin's client does this, the invitee has an account and still
+    /// no access: nobody else holds the share key. Call it for the nodes of a
+    /// [`DriveEvent::ExternalInvitationsConvertible`](crate::DriveEvent::ExternalInvitationsConvertible).
+    ///
+    /// Each invitation must carry the signature of somebody who still is an
+    /// admin of the share. One that does not is revoked, since a server could
+    /// have made it up to be let in. Whatever could not be checked, because a
+    /// key lookup or a request failed, is left as it is and reported in
+    /// [`left`](ConvertedInvitations::left).
+    ///
+    /// Ported from TS `SharingManagement.autoConvertExternalInvitations`. It
+    /// diverges in one place: TS also revokes when the inviter has no public
+    /// keys at all, here that invitation is left.
+    pub async fn convert_external_invitations(
+        &self,
+        uid: &NodeUid,
+    ) -> Result<ConvertedInvitations> {
+        let mut timer = self.telemetry.start("convert_external_invitations");
+        let mut outcome = ConvertedInvitations::default();
+
+        let details = self
+            .get_link_details(&uid.volume_id, std::slice::from_ref(&uid.link_id))
+            .await?;
+        let Some((link, share_id)) = details
+            .links
+            .into_iter()
+            .find(|detail| detail.link.id == uid.link_id)
+            .and_then(|detail| Some((detail.link, detail.sharing?.share_id)))
+        else {
+            timer.success();
+            return Ok(outcome);
+        };
+        let path = format!("v2/shares/{share_id}/external-invitations");
+        let response: ExternalInvitationsResponse = self.http.get(&path).await?;
+        let registered: Vec<_> = response
+            .external_invitations
+            .into_iter()
+            .filter(|invitation| {
+                ExternalInvitationState::from_raw(invitation.state)
+                    == ExternalInvitationState::UserRegistered
+            })
+            .collect();
+        if registered.is_empty() {
+            timer.success();
+            return Ok(outcome);
+        }
+
+        let share: ShareResponse = self.http.get(&format!("shares/{share_id}")).await?;
+        let parent_key = self.resolve_parent_key(&uid.volume_id, &link).await?;
+        let node_key = decrypt_link_blocking(&parent_key, &link).await?.node_key;
+        let share_session_key = node_key.recover_message_session_key(&share.share.passphrase)?;
+        let (_, own_email, own_key) = self.membership_address_for(uid).await?;
+        let mut admins: HashSet<String> = self
+            .list_share_members_inner(&share_id)
+            .await?
+            .into_iter()
+            .filter(|member| member.role == MemberRole::Admin)
+            .map(|member| member.email.to_lowercase())
+            .collect();
+        let creator_known = share.creator.is_some();
+        admins.extend(share.creator.map(|creator| creator.to_lowercase()));
+
+        for invitation in registered {
+            let email = invitation.invitee_email.clone();
+            let inviter = &invitation.inviter_email;
+            let trust = if admins.contains(&inviter.to_lowercase()) {
+                match self.account.fetch_public_keys(inviter).await {
+                    Ok(keys) => signed_by(
+                        &invitation,
+                        &share_session_key,
+                        &VerificationKeyRing::from_public_keys(&keys),
+                    )?,
+                    Err(error) => {
+                        tracing::warn!(%share_id, %error, "cannot look up an inviter's keys");
+                        Trust::Unknown
+                    }
+                }
+            } else if creator_known {
+                Trust::Forged
+            } else {
+                Trust::Unknown
+            };
+
+            let done = match trust {
+                Trust::Unknown => {
+                    outcome.left.push(email);
+                    continue;
+                }
+                Trust::Forged => {
+                    tracing::warn!(%share_id, "revoking an external invitation that no admin of the share signed");
+                    self.delete_external_invitation(&external_invitation_from_dto(
+                        &share_id, invitation,
+                    ))
+                    .await
+                    .map(|()| &mut outcome.revoked)
+                }
+                Trust::Valid => self
+                    .convert_external_invitation(
+                        &share_id,
+                        &invitation,
+                        &share_session_key,
+                        &own_email,
+                        &own_key,
+                    )
+                    .await
+                    .map(|()| &mut outcome.converted),
+            };
+            match done {
+                Ok(list) => list.push(email),
+                Err(error) => {
+                    tracing::warn!(%share_id, %error, "an external invitation could not be converted");
+                    outcome.left.push(email);
+                }
+            }
+        }
+
+        timer.success();
+        Ok(outcome)
+    }
+
+    /// Invite the invitee of `external` as a Proton user, in its place.
+    async fn convert_external_invitation(
+        &self,
+        share_id: &ShareId,
+        external: &ExternalInvitationResponseDto,
+        share_session_key: &ContentKey,
+        inviter_email: &str,
+        inviter_key: &PrivateKey,
+    ) -> Result<()> {
+        let permissions = MemberRole::from_permissions(external.permissions)
+            .to_permissions()
+            .ok_or_else(|| {
+                ProtonError::invalid_operation("the external invitation offers no role")
+            })?;
+        // Past the cache: it may still say that this address has no keys.
+        let keys = self
+            .account
+            .fetch_public_keys(&external.invitee_email)
+            .await?;
+        let invitee_key = keys
+            .first()
+            .ok_or_else(|| ProtonError::invalid_operation("the invitee has no public key yet"))?;
+        let (key_packet, key_packet_signature) =
+            encrypt_invitation(share_session_key, inviter_key, invitee_key)?;
+        let request = InviteProtonUserRequest {
+            invitation: InviteProtonUserInvitationDto {
+                inviter_email: inviter_email.to_owned(),
+                invitee_email: external.invitee_email.clone(),
+                permissions,
+                key_packet,
+                key_packet_signature,
+                external_invitation_id: Some(external.external_invitation_id.clone()),
+            },
+            email_details: InviteEmailDetailsDto {
+                message: None,
+                item_name: None,
+            },
+        };
+        let path = format!("v2/shares/{share_id}/invitations");
+        let _: InviteProtonUserResponse = self.http.post(&path, &request).await?;
         Ok(())
     }
 
@@ -438,6 +662,34 @@ impl ProtonDriveClient {
     }
 }
 
+/// Whether an external invitation was made by somebody allowed to.
+#[derive(Debug, PartialEq, Eq)]
+enum Trust {
+    Valid,
+    Forged,
+    /// It could not be checked. Never a reason to revoke it.
+    Unknown,
+}
+
+/// Check an external invitation's signature against its inviter's keys.
+fn signed_by(
+    invitation: &ExternalInvitationResponseDto,
+    share_session_key: &ContentKey,
+    ring: &VerificationKeyRing,
+) -> Result<Trust> {
+    let status = verify_external_invitation(
+        share_session_key,
+        &invitation.invitee_email,
+        &invitation.signature,
+        ring,
+    )?;
+    Ok(match status {
+        VerificationStatus::Ok => Trust::Valid,
+        VerificationStatus::NoVerifier => Trust::Unknown,
+        _ => Trust::Forged,
+    })
+}
+
 /// Build a [`ShareInvitation`] model from its wire DTO.
 pub(super) fn invitation_from_dto(share_id: &ShareId, dto: ShareInvitationDto) -> ShareInvitation {
     ShareInvitation {
@@ -501,7 +753,77 @@ fn supported_invitation_ids(
 
 #[cfg(test)]
 mod tests {
-    use super::{share_target_types_query, supported_invitation_ids};
+    use proton_sdk::crypto::{
+        ContentKey, VerificationKeyRing, encrypt_external_invitation, generate_node_key,
+    };
+    use proton_sdk::ids::{LinkId, NodeUid, VolumeId};
+    use serde_json::json;
+
+    use super::{Trust, share_target_types_query, signed_by, supported_invitation_ids};
+    use crate::client::test_server::client_answering;
+    use crate::dtos::ExternalInvitationResponseDto;
+
+    fn external(state: i32, signature: &str) -> serde_json::Value {
+        json!({
+            "ExternalInvitationID": "ext", "InviterEmail": "me@proton.me",
+            "InviteeEmail": "new@example.com", "Permissions": 4, "CreateTime": 1,
+            "State": state, "ExternalInvitationSignature": signature
+        })
+    }
+
+    #[test]
+    fn an_external_invitation_is_revoked_only_when_its_signature_is_wrong() {
+        let inviter = generate_node_key().unwrap().key;
+        let share = ContentKey::generate();
+        let signature = encrypt_external_invitation(&share, &inviter, "new@example.com").unwrap();
+        let read = |signature: &str| -> ExternalInvitationResponseDto {
+            serde_json::from_value(external(2, signature)).unwrap()
+        };
+        let ring = VerificationKeyRing::from_private(&inviter);
+        let stranger = VerificationKeyRing::from_private(&generate_node_key().unwrap().key);
+        let nobody = VerificationKeyRing::from_public_keys(&[]);
+
+        let good = read(&signature);
+        assert_eq!(signed_by(&good, &share, &ring).unwrap(), Trust::Valid);
+        assert_eq!(signed_by(&good, &share, &stranger).unwrap(), Trust::Forged);
+        assert_eq!(signed_by(&read(""), &share, &ring).unwrap(), Trust::Forged);
+        // No key to check with says nothing about the invitation.
+        assert_eq!(signed_by(&good, &share, &nobody).unwrap(), Trust::Unknown);
+    }
+
+    /// Only `State` 2 means that the invitee registered: a pending (1) or a
+    /// deleted (4) invitation is not touched, and no key is asked for.
+    #[tokio::test]
+    async fn invitations_of_people_without_an_account_are_left_alone() {
+        let (client, seen) = client_answering(|line| {
+            if line.contains("/external-invitations") {
+                let body = json!({
+                    "Code": 1000, "ExternalInvitations": [external(1, "a"), external(4, "b")]
+                });
+                (200, body)
+            } else if line.contains("/links") {
+                let link = json!({
+                    "Link": {
+                        "LinkID": "node", "Type": 1, "ParentLinkID": "root", "State": 1,
+                        "CreateTime": 1, "ModifyTime": 2, "Name": "enc", "NodeKey": "k",
+                        "NodePassphrase": "p"
+                    },
+                    "Folder": { "NodeHashKey": "h" },
+                    "Sharing": { "ShareID": "share" }
+                });
+                (200, json!({ "Code": 1000, "Links": [link] }))
+            } else {
+                (422, json!({ "Code": 2000, "Error": "not expected" }))
+            }
+        })
+        .await;
+        let uid = NodeUid::new(VolumeId::new("volume"), LinkId::new("node"));
+
+        let outcome = client.convert_external_invitations(&uid).await.unwrap();
+
+        assert_eq!(outcome, Default::default());
+        assert_eq!(seen.lock().unwrap().len(), 2, "{seen:?}");
+    }
 
     #[test]
     fn invitation_listings_ask_each_client_for_its_own_target_types() {

@@ -29,6 +29,14 @@ pub(crate) const MAX_THUMBNAIL_IDS_PER_REQUEST: usize = 30;
 /// downloads at once.
 const THUMBNAIL_DOWNLOAD_CONCURRENCY: usize = 8;
 
+/// The block id of each thumbnail a revision lists, by type.
+fn listed_thumbnails(thumbnails: &[ThumbnailDto]) -> Vec<(i32, String)> {
+    thumbnails
+        .iter()
+        .filter_map(|t| Some((t.thumbnail_type, t.id.clone()?)))
+        .collect()
+}
+
 impl ProtonDriveClient {
     /// Download and decrypt a file's thumbnail of the given type, if it has one.
     ///
@@ -155,8 +163,39 @@ impl ProtonDriveClient {
         thumbnail_type: ThumbnailType,
         for_photos: bool,
     ) -> Result<Vec<FileThumbnail>> {
-        let mut results: Vec<FileThumbnail> = Vec::new();
+        let mut results = Vec::new();
+        self.enumerate_thumbnails_with_ctx(uids, thumbnail_type, for_photos, |thumbnail| {
+            results.push(thumbnail);
+        })
+        .await;
+        Ok(results)
+    }
 
+    /// As [`enumerate_thumbnails`](Self::enumerate_thumbnails), but hands each
+    /// thumbnail to `each` as it arrives, so the first ones can be shown while
+    /// the others are on their way. `each` gets every file once and must not
+    /// block.
+    ///
+    /// Beyond upstream.
+    pub async fn enumerate_thumbnails_with(
+        &self,
+        uids: &[NodeUid],
+        thumbnail_type: ThumbnailType,
+        each: impl FnMut(FileThumbnail) + Send,
+    ) {
+        self.enumerate_thumbnails_with_ctx(uids, thumbnail_type, false, each)
+            .await;
+    }
+
+    /// As [`enumerate_thumbnails_with`](Self::enumerate_thumbnails_with), but
+    /// routes lookups to the photos endpoint when `for_photos`.
+    pub(crate) async fn enumerate_thumbnails_with_ctx(
+        &self,
+        uids: &[NodeUid],
+        thumbnail_type: ThumbnailType,
+        for_photos: bool,
+        mut each: impl FnMut(FileThumbnail) + Send,
+    ) {
         // Group link ids by volume, preserving first-seen volume order.
         let mut volume_order: Vec<VolumeId> = Vec::new();
         let mut by_volume: HashMap<VolumeId, Vec<LinkId>> = HashMap::new();
@@ -179,33 +218,51 @@ impl ProtonDriveClient {
                     chunk,
                     thumbnail_type,
                     for_photos,
-                    &mut results,
+                    &mut each,
                 )
                 .await;
             }
         }
+    }
 
-        Ok(results)
+    /// Without `revisions/thumbnails`, which a self-hosted server may not know:
+    /// each file with requests of its own.
+    async fn thumbnails_one_by_one(
+        &self,
+        files: Vec<NodeUid>,
+        thumbnail_type: ThumbnailType,
+        for_photos: bool,
+        each: &mut (impl FnMut(FileThumbnail) + Send),
+    ) {
+        let mut found = stream::iter(files)
+            .map(|uid| async move {
+                let found = self.download_thumbnail_ctx(&uid, thumbnail_type, for_photos);
+                match found.await {
+                    Ok(Some(bytes)) => FileThumbnail::ok(uid, bytes),
+                    Ok(None) => FileThumbnail::missing(uid),
+                    Err(e) => FileThumbnail::err(uid, e),
+                }
+            })
+            .buffer_unordered(THUMBNAIL_DOWNLOAD_CONCURRENCY);
+        while let Some(thumbnail) = found.next().await {
+            each(thumbnail);
+        }
     }
 
     /// One batch of [`enumerate_thumbnails_ctx`](Self::enumerate_thumbnails_ctx):
-    /// up to `MAX_BATCH_COUNT` files on one volume, every outcome pushed to
-    /// `results`.
+    /// up to `MAX_BATCH_COUNT` files on one volume, every outcome handed to
+    /// `each`.
     async fn enumerate_thumbnail_batch(
         &self,
         volume_id: &VolumeId,
         link_ids: &[LinkId],
         thumbnail_type: ThumbnailType,
         for_photos: bool,
-        results: &mut Vec<FileThumbnail>,
+        each: &mut (impl FnMut(FileThumbnail) + Send),
     ) {
         let uid_of = |link_id: &LinkId| NodeUid::new(volume_id.clone(), link_id.clone());
-        let fail_all = |results: &mut Vec<FileThumbnail>, uids: Vec<NodeUid>, what: String| {
-            for uid in uids {
-                let error = ProtonError::invalid_operation(what.clone());
-                results.push(FileThumbnail::err(uid, error));
-            }
-        };
+        let failed =
+            |uid, what: &str| FileThumbnail::err(uid, ProtonError::invalid_operation(what));
 
         let details = match self
             .get_link_details_ctx(volume_id, link_ids, for_photos)
@@ -213,8 +270,10 @@ impl ProtonDriveClient {
         {
             Ok(details) => details,
             Err(e) => {
-                let uids = link_ids.iter().map(uid_of).collect();
-                fail_all(results, uids, format!("read file details: {e}"));
+                let what = format!("read file details: {e}");
+                for uid in link_ids.iter().map(uid_of) {
+                    each(failed(uid, &what));
+                }
                 return;
             }
         };
@@ -222,6 +281,8 @@ impl ProtonDriveClient {
         // revision id -> (file uid, content key)
         let mut targets: HashMap<String, (NodeUid, ContentKey)> = HashMap::new();
         let mut listed: HashSet<LinkId> = HashSet::with_capacity(link_ids.len());
+        self.load_parent_keys(volume_id, &details.links, for_photos)
+            .await;
         // Each file's key takes an unlock, so they are spread over the cores.
         // Files in one folder share its key: the first load serves them all.
         let mut unlocking = Vec::with_capacity(details.links.len());
@@ -236,16 +297,24 @@ impl ProtonDriveClient {
         let mut unlocked = stream::iter(unlocking).buffer_unordered(MAX_CONCURRENT_NODE_BUILDS);
         while let Some((uid, key)) = unlocked.next().await {
             match key {
-                Ok((revision_id, content_key, _)) => {
+                Ok((revision_id, content_key, thumbnails)) => {
+                    // A viewer asks for the larger picture next.
+                    let ids = listed_thumbnails(&thumbnails);
+                    if !ids.is_empty() {
+                        let content_key = content_key.clone();
+                        let known = ThumbnailTargets { content_key, ids };
+                        let mut cache = self.cache.lock().await;
+                        cache.thumbnail_targets.put(uid.clone(), known);
+                    }
                     targets.insert(revision_id, (uid, content_key));
                 }
-                Err(e) => results.push(FileThumbnail::err(uid, e)),
+                Err(e) => each(FileThumbnail::err(uid, e)),
             }
         }
         for link_id in link_ids.iter().filter(|id| !listed.contains(*id)) {
             let uid = uid_of(link_id);
             let error = ProtonError::invalid_operation(format!("file {uid} not found"));
-            results.push(FileThumbnail::err(uid, error));
+            each(FileThumbnail::err(uid, error));
         }
         if targets.is_empty() {
             return;
@@ -259,9 +328,17 @@ impl ProtonDriveClient {
         let response: RevisionThumbnailListResponse =
             match self.http.post_query(&path, &request).await {
                 Ok(response) => response,
+                Err(ProtonError::Api(e)) if e.http_status == 404 => {
+                    let files = targets.into_values().map(|(uid, _)| uid);
+                    self.thumbnails_one_by_one(files.collect(), thumbnail_type, for_photos, each)
+                        .await;
+                    return;
+                }
                 Err(e) => {
-                    let uids = targets.into_values().map(|(uid, _)| uid).collect();
-                    fail_all(results, uids, format!("resolve thumbnail blocks: {e}"));
+                    let what = format!("resolve thumbnail blocks: {e}");
+                    for (uid, _) in targets.into_values() {
+                        each(failed(uid, &what));
+                    }
                     return;
                 }
             };
@@ -269,7 +346,7 @@ impl ProtonDriveClient {
         for error in response.errors {
             if let Some((uid, _)) = targets.remove(&error.revision_id) {
                 let error = ProtonError::invalid_operation(error.error);
-                results.push(FileThumbnail::err(uid, error));
+                each(FileThumbnail::err(uid, error));
             }
         }
         let downloads: Vec<_> = response
@@ -281,7 +358,7 @@ impl ProtonDriveClient {
             })
             .collect();
         let http = &self.http;
-        let fetched: Vec<FileThumbnail> = stream::iter(downloads)
+        let mut fetched = stream::iter(downloads)
             .map(|(uid, content_key, block)| async move {
                 let downloaded = match http.get_storage_blob(&block.bare_url, &block.token).await {
                     Ok(ciphertext) => content_key
@@ -294,18 +371,15 @@ impl ProtonDriveClient {
                     Err(e) => FileThumbnail::err(uid, e),
                 }
             })
-            .buffer_unordered(THUMBNAIL_DOWNLOAD_CONCURRENCY)
-            .collect()
-            .await;
-        results.extend(fetched);
+            .buffer_unordered(THUMBNAIL_DOWNLOAD_CONCURRENCY);
+        while let Some(thumbnail) = fetched.next().await {
+            each(thumbnail);
+        }
 
         // A revision the server neither resolved nor refused has no thumbnail
         // of this type.
         for (uid, _) in targets.into_values() {
-            let error = ProtonError::invalid_operation(format!(
-                "node {uid} has no thumbnail of the requested type"
-            ));
-            results.push(FileThumbnail::err(uid, error));
+            each(FileThumbnail::missing(uid));
         }
     }
 
@@ -332,19 +406,14 @@ impl ProtonDriveClient {
         let (revision_id, content_key, revision_thumbnails) =
             self.file_content_key(uid, detail, for_photos).await?;
 
-        let listed = |thumbnails: &[ThumbnailDto]| -> Vec<(i32, String)> {
-            thumbnails
-                .iter()
-                .filter_map(|t| Some((t.thumbnail_type, t.id.clone()?)))
-                .collect()
-        };
-        let mut ids = listed(&revision_thumbnails);
+        let mut ids = listed_thumbnails(&revision_thumbnails);
         if ids.is_empty() {
             // The revision's thumbnail headers carry the block ids.
-            let (revision, _blocks) = self
-                .fetch_revision_blocks(&uid.volume_id, &uid.link_id, &revision_id)
+            let revision = self
+                .revision_transport()
+                .block_page(&uid.volume_id, &uid.link_id, &revision_id, 0)
                 .await?;
-            ids = listed(&revision.thumbnails);
+            ids = listed_thumbnails(&revision.thumbnails);
         }
         Ok(ThumbnailTargets { content_key, ids })
     }
@@ -426,8 +495,9 @@ impl ProtonDriveClient {
         }
         let checked: Vec<Option<NodeUid>> = stream::iter(unlisted)
             .map(|(uid, revision_id)| async move {
-                let (revision, _blocks) = self
-                    .fetch_revision_blocks(&uid.volume_id, &uid.link_id, &revision_id)
+                let revision = self
+                    .revision_transport()
+                    .block_page(&uid.volume_id, &uid.link_id, &revision_id, 0)
                     .await?;
                 Ok::<_, ProtonError>(revision.thumbnails.is_empty().then_some(uid))
             })

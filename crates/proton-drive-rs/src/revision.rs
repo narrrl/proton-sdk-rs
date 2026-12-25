@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock};
 
 use crate::dtos::BlockDto;
-use crate::transport::RevisionTransport;
+use crate::transport::{BLOCK_PAGE_SIZE, RevisionTransport};
 
 /// Content blocks fetched concurrently within a single file.
 ///
@@ -113,11 +113,13 @@ impl Revision {
     }
 }
 
-/// The block table, versioned so a refresh can be deduplicated: a caller that
-/// hit an expired URL records the generation it saw, and only re-lists the
-/// revision if nobody else has already replaced that generation.
-struct BlockTable {
-    blocks: Vec<BlockDto>,
+/// One page of the block table, versioned so a refresh can be deduplicated: a
+/// caller that hit an expired URL records the generation it saw, and only lists
+/// the page again if nobody else has already replaced that generation.
+#[derive(Default)]
+struct BlockPage {
+    /// `None` until the page is needed.
+    blocks: Option<Vec<BlockDto>>,
     generation: u64,
 }
 
@@ -125,24 +127,30 @@ struct BlockTable {
 ///
 /// Block URLs carry their own authorization and are handed out with a
 /// server-side lifetime we are never told, so any download long enough to
-/// outlive one has to re-list the revision mid-flight. That recovery is
+/// outlive one has to list its blocks again mid-flight. That recovery is
 /// identical for a seekable [`RevisionReader`] and for a whole-file download, so
 /// it lives here and both go through it.
+///
+/// The table is kept by page. A reader starts with the first and the last one
+/// and loads the others when it gets there, and an expired URL costs its page,
+/// not the whole table.
 pub(crate) struct BlockTargets {
     transport: RevisionTransport,
     uid: NodeUid,
     revision_id: String,
-    blocks: RwLock<BlockTable>,
-    /// Serializes block-table refreshes so a burst of expired-URL failures
-    /// triggers one re-listing rather than one per block.
-    refresh: Mutex<()>,
-    /// How many blocks the caller resolved the revision as having. A re-list
+    pages: Vec<RwLock<BlockPage>>,
+    /// Serializes the listing of each page, so a burst of reads that miss it or
+    /// meet expired URLs lists it once rather than once per block.
+    listing: Vec<Mutex<()>>,
+    /// How many blocks the caller resolved the revision as having. A listing
     /// that disagrees means the revision changed underneath the transfer, which
     /// no amount of retrying fixes.
     expected_blocks: usize,
 }
 
 impl BlockTargets {
+    /// `blocks` are those known so far, in order and in whole pages. The pages
+    /// missing from it are listed when needed.
     pub(crate) fn new(
         transport: RevisionTransport,
         uid: NodeUid,
@@ -150,15 +158,23 @@ impl BlockTargets {
         blocks: Vec<BlockDto>,
         expected_blocks: usize,
     ) -> Self {
+        let mut pages: Vec<BlockPage> = Vec::new();
+        pages.resize_with(
+            expected_blocks.div_ceil(BLOCK_PAGE_SIZE),
+            BlockPage::default,
+        );
+        for block in blocks {
+            let page = usize::try_from(block.index - 1).unwrap_or(0) / BLOCK_PAGE_SIZE;
+            if let Some(page) = pages.get_mut(page) {
+                page.blocks.get_or_insert_default().push(block);
+            }
+        }
         Self {
             transport,
             uid,
             revision_id,
-            blocks: RwLock::new(BlockTable {
-                blocks,
-                generation: 0,
-            }),
-            refresh: Mutex::new(()),
+            listing: pages.iter().map(|_| Mutex::new(())).collect(),
+            pages: pages.into_iter().map(RwLock::new).collect(),
             expected_blocks,
         }
     }
@@ -171,55 +187,74 @@ impl BlockTargets {
         &self.revision_id
     }
 
-    /// The storage URL and token for a block, plus the generation of the table
-    /// they came from.
+    /// The storage URL and token for a block, plus the generation of the page
+    /// they came from. Lists the page if it is not known yet.
     async fn location(&self, index: usize) -> Result<(String, String, u64)> {
-        let table = self.blocks.read().await;
-        let block = table.blocks.get(index).ok_or_else(|| {
+        let missing = || {
             ProtonError::invalid_operation(format!(
                 "block {index} is missing from revision {}",
                 self.revision_id
             ))
-        })?;
+        };
+        let number = index / BLOCK_PAGE_SIZE;
+        let page = self.pages.get(number).ok_or_else(missing)?;
+        let mut known = page.read().await;
+        if known.blocks.is_none() {
+            let unlisted = known.generation;
+            drop(known);
+            self.list_page(number, unlisted).await?;
+            known = page.read().await;
+        }
+        let block = known
+            .blocks
+            .as_ref()
+            .and_then(|blocks| blocks.get(index % BLOCK_PAGE_SIZE))
+            .ok_or_else(missing)?;
         Ok((
             block.bare_url.clone(),
             block.token.clone(),
-            table.generation,
+            known.generation,
         ))
     }
 
-    /// Re-list the revision to obtain fresh block URLs, unless another task has
-    /// already replaced the generation the caller saw.
-    async fn refresh(&self, seen_generation: u64) -> Result<()> {
-        let _guard = self.refresh.lock().await;
+    /// List page `number` for fresh block URLs, unless another task has already
+    /// replaced the generation the caller saw.
+    async fn list_page(&self, number: usize, seen_generation: u64) -> Result<()> {
+        let _guard = self.listing[number].lock().await;
 
-        if self.blocks.read().await.generation != seen_generation {
-            // Someone else refreshed while we waited; their table is at least as
+        if self.pages[number].read().await.generation != seen_generation {
+            // Someone else listed it while we waited; their page is at least as
             // fresh as one we would fetch now.
             return Ok(());
         }
 
-        let (_, blocks) = self
+        let blocks = self
             .transport
-            .list_blocks(&self.uid.volume_id, &self.uid.link_id, &self.revision_id)
-            .await?;
+            .block_page(
+                &self.uid.volume_id,
+                &self.uid.link_id,
+                &self.revision_id,
+                number,
+            )
+            .await?
+            .blocks;
 
-        if blocks.len() != self.expected_blocks {
+        let expected = (self.expected_blocks - number * BLOCK_PAGE_SIZE).min(BLOCK_PAGE_SIZE);
+        if blocks.len() != expected {
             return Err(ProtonError::invalid_operation(format!(
-                "revision {} changed block count while open ({} -> {})",
+                "revision {} changed block count while open (page {number}: {expected} -> {})",
                 self.revision_id,
-                self.expected_blocks,
                 blocks.len()
             )));
         }
 
-        let mut table = self.blocks.write().await;
-        table.blocks = blocks;
-        table.generation += 1;
+        let mut page = self.pages[number].write().await;
+        page.blocks = Some(blocks);
+        page.generation += 1;
         Ok(())
     }
 
-    /// Fetch one block's ciphertext, re-listing the revision once if its storage
+    /// Fetch one block's ciphertext, listing its page again once if its storage
     /// URL has expired.
     ///
     /// A block fetch carries a `pm-storage-token` and no session credential at
@@ -231,7 +266,7 @@ impl BlockTargets {
         match self.transport.http().get_storage_blob(&url, &token).await {
             Ok(bytes) => Ok(bytes),
             Err(e) if is_expired_block_url(&e) => {
-                self.refresh(generation).await?;
+                self.list_page(index / BLOCK_PAGE_SIZE, generation).await?;
                 let (url, token, _) = self.location(index).await?;
                 self.transport.http().get_storage_blob(&url, &token).await
             }
@@ -433,6 +468,7 @@ fn is_expired_block_url(error: &ProtonError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::test_server::client_answering_at;
 
     /// Assemble a read exactly as [`RevisionReader::read_at`] does: plan the
     /// blocks from what the reader *believes* the sizes are, then splice the
@@ -524,6 +560,171 @@ mod tests {
             8 << 20,
             "the size stat would show"
         );
+    }
+
+    /// A client of a server that has a revision with `served` blocks and answers
+    /// 404 for the block `expired` until a page was listed. Returns the
+    /// server's address and the pages listed so far, by their first block.
+    async fn table_server(
+        served: usize,
+        expired: Option<usize>,
+    ) -> (crate::ProtonDriveClient, String, impl Fn() -> Vec<String>) {
+        let mut fresh = false;
+        let (client, seen, base) = client_answering_at(move |host| move |line: &str| {
+            let path = line.split(' ').nth(1).unwrap_or_default();
+            if let Some(blob) = path.strip_prefix("/blob/") {
+                let gone = !fresh && expired.map(|n| n.to_string()).as_deref() == Some(blob);
+                return match gone {
+                    true => (404, serde_json::json!({ "Code": 2501, "Error": "gone" })),
+                    false => (200, serde_json::json!({ "Code": 1000, "Blob": blob })),
+                };
+            }
+            fresh = true;
+            let first: usize = path
+                .split("FromBlockIndex=")
+                .nth(1)
+                .and_then(|rest| rest.split('&').next())
+                .and_then(|first| first.parse().ok())
+                .expect("a page");
+            let blocks: Vec<_> = (first..first + BLOCK_PAGE_SIZE)
+                .take_while(|&index| index <= served)
+                .map(|index| {
+                    serde_json::json!({
+                        "Index": index, "BareURL": format!("{host}blob/{}", index - 1), "Token": "t",
+                    })
+                })
+                .collect();
+            (
+                200,
+                serde_json::json!({ "Code": 1000, "Revision": { "ID": "rev", "Blocks": blocks } }),
+            )
+        })
+        .await;
+        let listed = move || {
+            let seen = seen.lock().unwrap();
+            seen.iter()
+                .filter_map(|line| line.split("FromBlockIndex=").nth(1))
+                .map(|rest| rest.split('&').next().unwrap_or_default().to_owned())
+                .collect()
+        };
+        (client, base, listed)
+    }
+
+    /// Targets of a revision with `count` blocks of which `known` are listed.
+    async fn targets(
+        count: usize,
+        known: impl IntoIterator<Item = usize>,
+        served: usize,
+        expired: Option<usize>,
+    ) -> (BlockTargets, impl Fn() -> Vec<String>) {
+        let (client, base, listed) = table_server(served, expired).await;
+        let blocks = known
+            .into_iter()
+            .map(|index| BlockDto {
+                index: index as i32 + 1,
+                bare_url: format!("{base}blob/{index}"),
+                token: "t".into(),
+            })
+            .collect();
+        let uid = NodeUid::new("vol".into(), "file".into());
+        let targets = BlockTargets::new(
+            client.revision_transport(),
+            uid,
+            "rev".into(),
+            blocks,
+            count,
+        );
+        (targets, listed)
+    }
+
+    #[tokio::test]
+    async fn a_page_is_listed_when_its_first_block_is_read() {
+        let (targets, listed) = targets(160, (0..50).chain(150..160), 160, None).await;
+        for index in [0, 49, 150, 159] {
+            targets.ciphertext(index).await.expect("a known block");
+        }
+        assert!(listed().is_empty());
+
+        // Read side by side, as a player does: one listing serves them all.
+        let reads = (60..70).map(|index| targets.ciphertext(index));
+        for (index, bytes) in (60..70).zip(futures::future::join_all(reads).await) {
+            let bytes = bytes.expect("a block of the new page");
+            assert!(String::from_utf8_lossy(&bytes).contains(&format!("\"{index}\"")));
+        }
+        assert_eq!(listed(), ["51"]);
+
+        assert!(targets.ciphertext(160).await.is_err(), "past the end");
+        assert_eq!(listed(), ["51"]);
+    }
+
+    #[tokio::test]
+    async fn a_reader_starts_with_the_first_and_the_last_page() {
+        use crate::dtos::DecryptedCommonExtendedAttributes as Common;
+        let sizes = |count: usize, total: i64| {
+            Some(Common {
+                size: Some(total),
+                block_sizes: Some(vec![10; count]),
+                ..Default::default()
+            })
+        };
+        // Whole pages: the page after the last one has to be empty.
+        for (count, pages, known) in [(50, "1 51", 50), (150, "1 101 151", 100)] {
+            let (client, _, listed) = table_server(count, None).await;
+            let transport = client.revision_transport();
+            let (volume, file) = ("vol".into(), "file".into());
+            let first = transport.block_page(&volume, &file, "rev", 0).await;
+            let first = first.unwrap().blocks;
+            let common = sizes(count, count as i64 * 10);
+            let (blocks, found) = transport
+                .reader_blocks(&volume, &file, "rev", first, common.as_ref())
+                .await
+                .unwrap();
+            assert_eq!((blocks.len(), found), (known, count));
+            let mut listed = listed();
+            listed.sort_by_key(|page| page.parse::<usize>().unwrap());
+            assert_eq!(listed.join(" "), pages);
+        }
+
+        let (client, _, listed) = table_server(160, None).await;
+        let transport = client.revision_transport();
+        let (volume, file) = ("vol".into(), "file".into());
+        // Sizes that do not fit the table, sizes that do not add up, and none:
+        // then the table is fetched whole.
+        for (common, known) in [
+            (sizes(160, 1600), 60),
+            (sizes(159, 1590), 160),
+            (sizes(200, 2000), 160),
+            (sizes(150, 1500), 160),
+            (sizes(50, 500), 160),
+            (sizes(160, 3), 160),
+            (None, 160),
+        ] {
+            let first = transport.block_page(&volume, &file, "rev", 0).await;
+            let first = first.unwrap().blocks;
+            let (blocks, count) = transport
+                .reader_blocks(&volume, &file, "rev", first, common.as_ref())
+                .await
+                .unwrap();
+            assert_eq!((blocks.len(), count), (known, 160));
+            if known == 60 {
+                assert_eq!(listed(), ["1", "151"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_url_lists_only_its_own_page_again() {
+        let (targets, listed) = targets(160, 0..160, 160, Some(149)).await;
+        targets.ciphertext(149).await.expect("read after listing");
+        assert_eq!(listed(), ["101"]);
+    }
+
+    #[tokio::test]
+    async fn a_page_shorter_than_the_revision_was_said_to_be_is_refused() {
+        let (targets, _) = targets(160, 0..50, 120, None).await;
+        targets.ciphertext(60).await.expect("a full page");
+        let error = targets.ciphertext(110).await.expect_err("half a page");
+        assert!(error.to_string().contains("changed block count"), "{error}");
     }
 
     /// What [`BlockTargets::ciphertext`] treats as "this URL expired, re-list
