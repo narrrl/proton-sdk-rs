@@ -9,6 +9,8 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+## [0.19.2] — 2026-12-26
+
 ### Added
 
 - `ContentKey::decrypt_block_owned` takes the ciphertext and decrypts it in its own buffer.
