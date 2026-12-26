@@ -58,8 +58,7 @@ use crate::client::{
 };
 use crate::crypto::{decrypt_extended_attributes_unverified, decrypt_link, decrypt_link_blocking};
 
-/// Nodes built at once from one batch of link details when their keys are
-/// unlocked, as in the account client.
+/// Nodes built at once from one batch of link details, as in the account client.
 const MAX_CONCURRENT_NODE_BUILDS: usize = 8;
 use crate::dtos::{
     AggregateLinksResponse, FileCreationRequest, FileCreationResponse, FileDto,
@@ -734,42 +733,26 @@ impl ProtonDrivePublicLinkClient {
                         }
                     }
                 }
-                // A full build unlocks each node's key, an S2K of tens of
-                // milliseconds: on the blocking pool, several at once, so a
-                // listing uses more than one core and never stalls the reactor.
-                // A light one only decrypts a name and stays where it is.
-                let built: Vec<(LinkId, Result<Node>)> = if light {
-                    keyed
-                        .iter()
-                        .map(|(details, key)| {
-                            (
-                                details.link.id.clone(),
-                                self.build_node(&volume_id, details, key, true),
-                            )
-                        })
-                        .collect()
-                } else {
+                // On the blocking pool, several at once, so a listing uses more
+                // than one core and never stalls the reactor. That goes for a
+                // light build too: it decrypts only a name, but a batch has up
+                // to `MAX_BATCH_COUNT` of them.
+                let built: Vec<(LinkId, Result<Node>)> =
                     stream::iter(keyed.into_iter().map(|(details, key)| {
                         let client = self.clone();
                         let volume_id = volume_id.clone();
                         async move {
                             let link_id = details.link.id.clone();
-                            let built = tokio::task::spawn_blocking(move || {
-                                client.build_node(&volume_id, &details, &key, false)
+                            let built = blocking(move || {
+                                client.build_node(&volume_id, &details, &key, light)
                             })
-                            .await
-                            .unwrap_or_else(|e| {
-                                Err(ProtonError::invalid_operation(format!(
-                                    "node build task failed: {e}"
-                                )))
-                            });
+                            .await;
                             (link_id, built)
                         }
                     }))
                     .buffered(MAX_CONCURRENT_NODE_BUILDS)
                     .collect()
-                    .await
-                };
+                    .await;
                 for (link_id, node) in built {
                     match node {
                         Ok(node) => nodes.push(node),
@@ -1932,6 +1915,108 @@ mod tests {
             !leaks(&events),
             "the token reached the observer: {events:?}"
         );
+    }
+
+    /// An open client of a link to the folder `root`, whose server answers every
+    /// request with `body`. The handshake is left out.
+    async fn opened(
+        body: String,
+        root_key: &proton_sdk::crypto::PrivateKey,
+    ) -> super::ProtonDrivePublicLinkClient {
+        use super::*;
+        let (base, _) = serve("200 OK", body.leak()).await;
+        let tokens = Tokens {
+            access_token: "access".into(),
+            refresh_token: String::new(),
+        };
+        let http = ApiHttpClient::new(config(&base), SessionId::new("session"), tokens).unwrap();
+        let session = Arc::new(PublicLinkSession {
+            credentials: Credentials {
+                config: config(&base),
+                token: TOKEN.into(),
+                password: "pw".into(),
+                telemetry: NoopTelemetry::shared(),
+            },
+            live: std::sync::RwLock::new(LiveSession {
+                http,
+                generation: 0,
+            }),
+            renewing: tokio::sync::Mutex::new(()),
+        });
+        let slots = Arc::new(Semaphore::new(DEFAULT_MAX_INFLIGHT_BLOCKS));
+        let root_uid = NodeUid::new(VolumeId::new("volume"), LinkId::new("root"));
+        let mut node_keys = LruCache::new(NonZeroUsize::new(NODE_KEY_CACHE_CAPACITY).unwrap());
+        node_keys.put(root_uid.clone(), root_key.clone());
+        ProtonDrivePublicLinkClient {
+            transport: RevisionTransport::new(session.clone(), slots),
+            session,
+            share_key: root_key.clone(),
+            root_uid,
+            public_role: MemberRole::Viewer,
+            node_keys: Arc::new(std::sync::Mutex::new(node_keys)),
+            key_loads: Arc::new(SingleFlight::default()),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listing_keeps_its_order_and_skips_only_what_it_cannot_open() {
+        use proton_sdk::crypto::generate_node_key;
+        use proton_sdk::ids::{LinkId, NodeUid, VolumeId};
+        use serde_json::json;
+
+        const FILES: usize = 30;
+        const BROKEN: usize = 7;
+        let root = generate_node_key().unwrap();
+        let node = generate_node_key().unwrap();
+        let passphrase = root.key.encrypt(&node.passphrase).unwrap();
+        let links: Vec<_> = (0..FILES)
+            .map(|n| {
+                // The broken one is written for a key that nobody here has.
+                let reader = if n == BROKEN { &node.key } else { &root.key };
+                let size = format!(r#"{{"Common":{{"Size":{n}}}}}"#);
+                json!({
+                    "Link": {
+                        "LinkID": format!("link{n}"), "Type": 2, "ParentLinkID": "root",
+                        "State": 1, "CreateTime": 1, "ModifyTime": 1,
+                        "Name": reader.encrypt(format!("file {n}").as_bytes()).unwrap(),
+                        "NodeKey": node.locked_armored, "NodePassphrase": passphrase,
+                        "NodePassphraseSignature": null, "SignatureEmail": null,
+                        "NameSignatureEmail": null,
+                    },
+                    "File": {
+                        "MediaType": "text/plain", "TotalEncryptedSize": 1,
+                        "ContentKeyPacket": null, "ContentKeyPacketSignature": null,
+                        "ActiveRevision": {
+                            "RevisionID": "revision", "CreateTime": 1, "State": 1,
+                            "EncryptedSize": 1, "SignatureEmail": null,
+                            "XAttr": node.key.encrypt(size.as_bytes()).unwrap(),
+                        },
+                    },
+                })
+            })
+            .collect();
+        let uids: Vec<NodeUid> = (0..FILES)
+            .map(|n| NodeUid::new(VolumeId::new("volume"), LinkId::new(format!("link{n}"))))
+            .collect();
+        let body = json!({ "Code": 1000, "Links": links }).to_string();
+        let client = opened(body, &root.key).await;
+
+        let readable: Vec<usize> = (0..FILES).filter(|n| *n != BROKEN).collect();
+        let names: Vec<String> = readable.iter().map(|n| format!("file {n}")).collect();
+        let light = client.enumerate_nodes_light(&uids).await.unwrap();
+        let full = client.enumerate_nodes(&uids).await.unwrap();
+        for nodes in [&light, &full] {
+            let found: Vec<&str> = nodes.iter().map(|node| node.name.as_str()).collect();
+            assert_eq!(found, names);
+        }
+        let size = |node: &crate::Node| match &node.kind {
+            crate::NodeKind::File { claimed_size, .. } => *claimed_size,
+            other => panic!("not a file: {other:?}"),
+        };
+        assert!(light.iter().all(|node| size(node).is_none()));
+        let sizes: Vec<_> = full.iter().map(size).collect();
+        let expected: Vec<_> = readable.iter().map(|n| Some(*n as i64)).collect();
+        assert_eq!(sizes, expected);
     }
 
     #[test]

@@ -9,6 +9,13 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+### Changed
+
+- **Full listings use all cores.** `enumerate_nodes` opened the content key and the
+  attributes of every file on the one thread that polls the listing.
+- A light listing of a public link no longer decrypts a whole batch of names on the
+  runtime. It uses several threads of the blocking pool, as a full one does.
+
 ## [0.19.1] — 2026-12-26
 
 ### Added
