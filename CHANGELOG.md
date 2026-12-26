@@ -9,6 +9,8 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+## [0.19.1] — 2026-12-26
+
 ### Added
 
 - **Photos shared with us can be favorited.** `update_photos` used to refuse
