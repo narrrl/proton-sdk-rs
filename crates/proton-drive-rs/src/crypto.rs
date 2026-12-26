@@ -225,6 +225,11 @@ async fn decrypt_link_parts(
 /// The signature is over the exported session key; the verification ring is the
 /// node key plus any node-author keys (C# `NodeCrypto.DecryptContentKey`).
 /// Returns the status alongside the key; verification is non-fatal.
+///
+/// The PGP work runs on the blocking pool, as does that of
+/// [`decrypt_extended_attributes_verified`]. Inline, these two were half of what
+/// opening a file costs, and a listing polls all its files from one task: that
+/// half ran on one core, however many files were in flight.
 pub async fn decrypt_content_key_verified(
     account: &AccountClient,
     node_key: &PrivateKey,
@@ -232,16 +237,25 @@ pub async fn decrypt_content_key_verified(
     content_key_packet: &[u8],
     content_key_signature: Option<&str>,
 ) -> Result<(ContentKey, VerificationStatus)> {
-    let content_key = node_key.decrypt_content_key(content_key_packet)?;
-    let status = match content_key_signature {
-        Some(sig) => {
+    let signature = match content_key_signature {
+        Some(signature) => {
             let claim = AuthorshipClaim::create(account, node_signature_email).await;
-            let exported = content_key.export()?;
-            verify_detached(sig, &exported, &claim.content_ring(node_key))
+            Some((signature.to_owned(), claim.content_ring(node_key)))
         }
-        None => VerificationStatus::NotSigned,
+        None => None,
     };
-    Ok((content_key, status))
+    let node_key = node_key.clone();
+    let packet = content_key_packet.to_vec();
+
+    blocking(move || {
+        let content_key = node_key.decrypt_content_key(&packet)?;
+        let status = match signature {
+            Some((signature, ring)) => verify_detached(&signature, &content_key.export()?, &ring),
+            None => VerificationStatus::NotSigned,
+        };
+        Ok((content_key, status))
+    })
+    .await
 }
 
 /// Decrypt a revision's extended attributes (`XAttr`) with the node key and
@@ -259,11 +273,18 @@ pub async fn decrypt_extended_attributes_verified(
     armored_xattr: &str,
 ) -> Result<(DecryptedExtendedAttributes, VerificationStatus)> {
     let claim = AuthorshipClaim::create(account, revision_signature_email).await;
-    let (json, status) = node_key.decrypt_armored_verify(armored_xattr, &claim.ring(node_key))?;
-    let attrs = serde_json::from_slice(&json).map_err(|e| {
-        ProtonError::invalid_operation(format!("deserialize extended attributes: {e}"))
-    })?;
-    Ok((attrs, status))
+    let ring = claim.ring(node_key);
+    let node_key = node_key.clone();
+    let armored_xattr = armored_xattr.to_owned();
+
+    blocking(move || {
+        let (json, status) = node_key.decrypt_armored_verify(&armored_xattr, &ring)?;
+        let attrs = serde_json::from_slice(&json).map_err(|e| {
+            ProtonError::invalid_operation(format!("deserialize extended attributes: {e}"))
+        })?;
+        Ok((attrs, status))
+    })
+    .await
 }
 
 /// Decrypt a revision's extended attributes without verifying their signature.
