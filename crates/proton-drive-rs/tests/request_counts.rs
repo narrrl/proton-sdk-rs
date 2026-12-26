@@ -6,63 +6,15 @@
 mod server;
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
-use proton_drive_rs::{ProtonDriveClient, ThumbnailType};
-use proton_sdk::account::KeyPassphrases;
-use proton_sdk::config::ProtonClientConfiguration;
-use proton_sdk::crypto::{GeneratedNodeKey, generate_node_key};
-use proton_sdk::ids::{LinkId, NodeUid, SessionId, UserId};
-use proton_sdk::session::{PasswordMode, ProtonApiSession, ResumeParameters};
-use server::{Network, Server};
+use proton_drive_rs::ThumbnailType;
+use proton_sdk::ids::{LinkId, NodeUid};
+use server::{client, run, server};
 
 const LINKS: &str = "POST drive/v2/volumes/volume/links";
 const REVISION: &str = "GET drive/v2/volumes/volume/files/revisions";
 const AUTHOR_KEYS: &str = "GET core/v4/keys/all";
 const MIME: &str = "text/plain";
-
-/// Without optimization the SDK's futures outgrow the stack of a test thread.
-fn run(test: impl Future<Output = ()> + Send + 'static) {
-    let work = move || {
-        let mut runtime = tokio::runtime::Builder::new_current_thread();
-        runtime.enable_all().build().unwrap().block_on(test);
-    };
-    let thread = std::thread::Builder::new().stack_size(16 << 20);
-    if let Err(panic) = thread.spawn(work).unwrap().join() {
-        std::panic::resume_unwind(panic);
-    }
-}
-
-async fn server() -> (Server, GeneratedNodeKey) {
-    let key = generate_node_key().unwrap();
-    let instant = Network {
-        round_trip: Duration::ZERO,
-        speed: None,
-        slow: None,
-    };
-    (Server::start(&key, instant).await, key)
-}
-
-/// A client with nothing cached, as after a start.
-fn client(server: &Server, key: &GeneratedNodeKey) -> ProtonDriveClient {
-    let session = ProtonApiSession::resume(
-        ProtonClientConfiguration::new("test@1.0").with_base_url(&server.base),
-        ResumeParameters {
-            session_id: SessionId::new("session"),
-            username: "user".into(),
-            user_id: UserId::new("user"),
-            access_token: "access".into(),
-            refresh_token: "refresh".into(),
-            scopes: Vec::new(),
-            is_waiting_for_second_factor_code: false,
-            password_mode: PasswordMode::Single,
-        },
-    )
-    .unwrap();
-    let mut passphrases = KeyPassphrases::new();
-    passphrases.insert("key", key.passphrase.clone());
-    ProtonDriveClient::with_key_passphrases(&session, passphrases)
-}
 
 fn count(requests: &BTreeMap<String, usize>, kind: &str) -> usize {
     requests.get(kind).copied().unwrap_or(0)

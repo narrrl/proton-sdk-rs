@@ -8,9 +8,13 @@
 //!   `username=`, `password=`   (in `.env`)
 //!   `PROTON_TOTP_SECRET=`      (base32 2FA secret; env var)
 //!
+//! Tests between two people also need a second account: `PROTON_SECOND_ACCOUNT`
+//! is the path of its `.env` file.
+//!
 //! Read-only `live_login` example duplicates the TOTP/dotenv logic; this is the
 //! authenticated-client factory for the mutating integration suite.
 
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, KeyInit, Mac};
@@ -60,7 +64,40 @@ static SHARED: tokio::sync::OnceCell<Option<LiveClient>> = tokio::sync::OnceCell
 /// let client = &live.client;
 /// ```
 pub async fn live_client() -> Option<&'static LiveClient> {
-    SHARED.get_or_init(build_live_client).await.as_ref()
+    SHARED
+        .get_or_init(|| {
+            build_live_client(Account {
+                env: repo_file(".env"),
+                session: repo_file(".proton_session.json"),
+            })
+        })
+        .await
+        .as_ref()
+}
+
+/// A client for the second account, or `None` when `PROTON_SECOND_ACCOUNT` does
+/// not name its `.env` file. Logs in on every call, so call it once per binary.
+#[allow(dead_code)]
+pub async fn second_live_client() -> Option<LiveClient> {
+    let Some(env) = std::env::var_os("PROTON_SECOND_ACCOUNT") else {
+        eprintln!("[skip] PROTON_SECOND_ACCOUNT not set");
+        return None;
+    };
+    build_live_client(Account {
+        env: env.into(),
+        session: repo_file(".proton_session.second.json"),
+    })
+    .await
+}
+
+/// Where one account's credentials and cached session are.
+struct Account {
+    env: PathBuf,
+    session: PathBuf,
+}
+
+fn repo_file(name: &str) -> PathBuf {
+    [env!("CARGO_MANIFEST_DIR"), "../..", name].iter().collect()
 }
 
 /// Perform the one-time SRP + 2FA login and build the client.
@@ -70,8 +107,8 @@ pub async fn live_client() -> Option<&'static LiveClient> {
 /// [`ProtonApiSession::resume`] from that file instead of doing SRP+2FA again; the
 /// stored refresh token auto-refreshes via the http client's 401 path, so no TOTP
 /// is needed. A missing/dead cache falls back to a fresh login.
-async fn build_live_client() -> Option<LiveClient> {
-    let (username, password) = match read_dotenv() {
+async fn build_live_client(account: Account) -> Option<LiveClient> {
+    let (username, password) = match read_dotenv(&account.env) {
         Ok(creds) => creds,
         Err(e) => {
             eprintln!("[skip] no .env credentials: {e}");
@@ -94,7 +131,7 @@ async fn build_live_client() -> Option<LiveClient> {
     // read them is useless to these tests even though it looks alive. Probing a
     // route that does not need the scope is what let a dead session through and
     // failed the whole binary.
-    if let Some(stored) = load_cached_session() {
+    if let Some(stored) = load_cached_session(&account.session) {
         let session = ProtonApiSession::resume(config.clone(), stored.into_params())
             .expect("resume cached session");
         let probe = session
@@ -111,7 +148,7 @@ async fn build_live_client() -> Option<LiveClient> {
             Ok(_) | Err(_) => {
                 eprintln!("[auth] resumed cached session (no TOTP)");
                 // Refresh may have rotated the tokens; re-persist the current set.
-                save_session(&session).await;
+                save_session(&session, &account.session).await;
                 let client = ProtonDriveClient::new(&session, password.into_bytes());
                 return Some(LiveClient {
                     client,
@@ -121,19 +158,15 @@ async fn build_live_client() -> Option<LiveClient> {
         }
     }
 
-    let totp_secret = match read_totp_secret() {
-        Some(s) => s,
-        None => {
-            eprintln!("[skip] PROTON_TOTP_SECRET not set (env or .env)");
-            return None;
-        }
-    };
-
     let mut session = ProtonApiSession::begin(config, &username, password.as_bytes())
         .await
         .expect("SRP login failed");
 
     if session.is_waiting_for_second_factor() {
+        let Some(totp_secret) = read_totp_secret(&account.env) else {
+            eprintln!("[skip] the account needs PROTON_TOTP_SECRET (env or .env)");
+            return None;
+        };
         let code = totp_fresh(&totp_secret).expect("TOTP compute failed");
         session
             .apply_second_factor_code(&code)
@@ -141,7 +174,7 @@ async fn build_live_client() -> Option<LiveClient> {
             .expect("2FA submission failed");
     }
 
-    save_session(&session).await;
+    save_session(&session, &account.session).await;
     let client = ProtonDriveClient::new(&session, password.into_bytes());
     Some(LiveClient {
         client,
@@ -196,19 +229,14 @@ impl StoredSession {
     }
 }
 
-/// Repo-root path of the gitignored session cache.
-fn session_cache_path() -> String {
-    concat!(env!("CARGO_MANIFEST_DIR"), "/../../.proton_session.json").to_owned()
-}
-
 /// Load the cached session, or `None` if absent/unparseable.
-fn load_cached_session() -> Option<StoredSession> {
-    let text = std::fs::read_to_string(session_cache_path()).ok()?;
+fn load_cached_session(path: &Path) -> Option<StoredSession> {
+    let text = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&text).ok()
 }
 
 /// Persist the session's current tokens to the cache file (best-effort).
-async fn save_session(session: &ProtonApiSession) {
+async fn save_session(session: &ProtonApiSession, path: &Path) {
     let tokens = session.current_tokens().await;
     let stored = StoredSession {
         session_id: session.session_id().as_str().to_owned(),
@@ -224,7 +252,7 @@ async fn save_session(session: &ProtonApiSession) {
     };
     match serde_json::to_string_pretty(&stored) {
         Ok(json) => {
-            if let Err(e) = std::fs::write(session_cache_path(), json) {
+            if let Err(e) = std::fs::write(path, json) {
                 eprintln!("[auth] could not write session cache: {e}");
             }
         }
@@ -233,9 +261,9 @@ async fn save_session(session: &ProtonApiSession) {
 }
 
 /// Minimal `.env` reader: `key=value` lines, trims whitespace, ignores `#`.
-fn read_dotenv() -> Result<(String, String), Box<dyn std::error::Error>> {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.env");
-    let text = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
+fn read_dotenv(path: &Path) -> Result<(String, String), Box<dyn std::error::Error>> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let mut username = None;
     let mut password = None;
     for line in text.lines() {
@@ -258,16 +286,15 @@ fn read_dotenv() -> Result<(String, String), Box<dyn std::error::Error>> {
     ))
 }
 
-/// TOTP secret from `PROTON_TOTP_SECRET` env var, falling back to a
-/// `PROTON_TOTP_SECRET=` line in `.env`.
-fn read_totp_secret() -> Option<String> {
+/// TOTP secret from the `PROTON_TOTP_SECRET` env var, falling back to a
+/// `PROTON_TOTP_SECRET=` line in the account's `.env`.
+fn read_totp_secret(path: &Path) -> Option<String> {
     if let Ok(s) = std::env::var("PROTON_TOTP_SECRET") {
         let trimmed = s.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_owned());
         }
     }
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.env");
     let text = std::fs::read_to_string(path).ok()?;
     for line in text.lines() {
         let line = line.trim();

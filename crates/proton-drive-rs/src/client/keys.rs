@@ -254,14 +254,53 @@ impl ProtonDriveClient {
     /// As [`resolve_parent_key`](Self::resolve_parent_key), but for `for_photos`
     /// it routes ancestor lookups to the photos endpoint and falls back to the
     /// photos share key (not My Files) at the volume root.
+    ///
+    /// A photo in an album shared with us comes without its parent, and an album
+    /// plays that role (C# `GetAlbumNodePassphraseDecryptionKeyAsync`). It may be
+    /// in albums we cannot open, so each is tried, one with a cached key first (as
+    /// TS does), to not ask for the others once per photo. Unlike C#, the photo's own
+    /// share comes last, for a photo that is shared by itself as well.
     pub(super) async fn resolve_parent_key_ctx(
         &self,
         volume_id: &VolumeId,
         link: &LinkDto,
         for_photos: bool,
     ) -> Result<PrivateKey> {
+        if link.parent_id.is_none() {
+            let mut album_ids: Vec<&LinkId> = link.album_ids.iter().collect();
+            if album_ids.len() > 1 {
+                let mut cache = self.cache.lock().await;
+                album_ids.sort_by_key(|&album_id| {
+                    let uid = NodeUid::new(volume_id.clone(), album_id.clone());
+                    cache.folder_keys.get(&uid).is_none()
+                });
+            }
+            for album_id in album_ids {
+                let album = ParentKeyId::Parent(album_id.clone());
+                match self.resolve_key(volume_id, album, None, for_photos).await {
+                    Ok(key) => return Ok(key),
+                    Err(error) => {
+                        tracing::debug!(link_id = %link.id, %album_id, %error, "no key from this album");
+                    }
+                }
+            }
+        }
+        let share_id = link.share_id.clone();
+        self.resolve_key(volume_id, ParentKeyId::of(link), share_id, for_photos)
+            .await
+    }
+
+    /// The key that `id` names, from the cache or by walking up to it. A root
+    /// brings the `share_id` its link details name.
+    async fn resolve_key(
+        &self,
+        volume_id: &VolumeId,
+        id: ParentKeyId,
+        share_id: Option<ShareId>,
+        for_photos: bool,
+    ) -> Result<PrivateKey> {
         // An already-decrypted parent key needs neither a walk nor a queue.
-        if let Some(parent_id) = &link.parent_id {
+        if let ParentKeyId::Parent(parent_id) = &id {
             let uid = NodeUid::new(volume_id.clone(), parent_id.clone());
             if let Some(key) = self.cache.lock().await.folder_keys.get(&uid) {
                 return Ok(key.clone());
@@ -273,30 +312,34 @@ impl ProtonDriveClient {
         // does it and the rest wait. A root's share key and the node key its
         // children want are different keys of the same link, so they must not
         // join each other's load (`ParentKeyId` tells them apart).
-        let target = (volume_id.clone(), ParentKeyId::of(link), for_photos);
+        let target = (volume_id.clone(), id.clone(), for_photos);
         let client = self.clone();
         let volume_id = volume_id.clone();
-        let link = link.clone();
         self.parent_key_loads
             .run(target, async move {
                 client
-                    .resolve_parent_key_walk(&volume_id, &link, for_photos)
+                    .resolve_key_walk(&volume_id, id, share_id, for_photos)
                     .await
             })
             .await
     }
 
-    /// The ancestor walk behind [`resolve_parent_key_ctx`]: climb to the nearest
-    /// decrypted key (or the root share key) and decrypt downward from there,
+    /// The ancestor walk behind [`resolve_key`](Self::resolve_key): climb to the
+    /// nearest decrypted key (or the root share key) and decrypt downward from there,
     /// caching every folder key on the way.
-    async fn resolve_parent_key_walk(
+    async fn resolve_key_walk(
         &self,
         volume_id: &VolumeId,
-        link: &LinkDto,
+        id: ParentKeyId,
+        mut share_id: Option<ShareId>,
         for_photos: bool,
     ) -> Result<PrivateKey> {
         let mut ancestry: Vec<LinkDto> = Vec::new();
-        let mut current = link.parent_id.clone();
+        // The topmost link of the walk, whose share key starts it.
+        let (mut current, mut root_id) = match id {
+            ParentKeyId::Parent(parent_id) => (Some(parent_id.clone()), parent_id),
+            ParentKeyId::Root(link_id) => (None, link_id),
+        };
         let mut base_key: Option<PrivateKey> = None;
 
         while let Some(parent_id) = current.take() {
@@ -328,29 +371,30 @@ impl ProtonDriveClient {
                     ))
                 })?;
                 current = ancestor.parent_id.clone();
+                root_id = ancestor.id.clone();
+                share_id = ancestor.share_id.clone();
                 ancestry.push(ancestor);
             }
         }
 
         // Start from the resolved base (cached ancestor key, or the share key
-        // for a root) and decrypt downward toward `link`'s parent.
+        // for a root) and decrypt downward toward the wanted one.
         let mut key = match base_key {
             Some(key) => key,
             None if for_photos => {
                 // Usually the photos root, but an album another user shares
                 // with us is parentless on *their* photos volume and wrapped
                 // to the membership share we were granted.
-                let root_id = ancestry.last().map_or(&link.id, |a| &a.id);
-                self.photos_root_share_key(volume_id, root_id).await?
+                self.photos_root_share_key(volume_id, &root_id, share_id.as_ref())
+                    .await?
             }
             None => {
-                // The topmost ancestor (or `link` itself when it is parentless)
-                // is a volume root. Usually that's My Files, but device roots
-                // live on the same volume with their *own* share key, so pick
-                // the share by matching the root link id rather than assuming
-                // My Files (which would fail to decrypt: "missing key").
-                let root_id = ancestry.last().map_or(&link.id, |a| &a.id);
-                self.root_link_share_key(volume_id, root_id).await?
+                // The topmost link is a volume root. Usually that's My Files,
+                // but device roots live on the same volume with their *own*
+                // share key, so pick the share by matching the root link id
+                // rather than assuming My Files (which would fail to decrypt: "missing key").
+                self.root_link_share_key(volume_id, &root_id, share_id.as_ref())
+                    .await?
             }
         };
 
@@ -464,8 +508,14 @@ impl ProtonDriveClient {
             let mut waiting = Vec::new();
             for folder in folders {
                 let key = match &folder.parent_id {
-                    None if for_photos => self.photos_root_share_key(volume_id, &folder.id).await,
-                    None => self.root_link_share_key(volume_id, &folder.id).await,
+                    None if for_photos => {
+                        self.photos_root_share_key(volume_id, &folder.id, folder.share_id.as_ref())
+                            .await
+                    }
+                    None => {
+                        self.root_link_share_key(volume_id, &folder.id, folder.share_id.as_ref())
+                            .await
+                    }
                     Some(parent) => {
                         let uid = NodeUid::new(volume_id.clone(), parent.clone());
                         let known = match keys.get(parent) {
@@ -696,6 +746,8 @@ mod tests {
             id: LinkId::new(id),
             link_type: 1,
             parent_id: parent_id.map(LinkId::new),
+            album_ids: Vec::new(),
+            share_id: None,
             state: 1,
             creation_time: 0,
             modification_time: 0,

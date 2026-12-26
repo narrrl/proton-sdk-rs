@@ -618,9 +618,10 @@ impl ProtonPhotosClient {
     /// C# `ProtonPhotosClient.UpdatePhotosAsync`: one outcome per input update,
     /// in input order — a photo that fails does not stop the others.
     /// [`PhotoTag::Favorite`] is not a plain tag: it is set through the dedicated
-    /// `favorite` endpoint, and only for photos that already live on our own
-    /// photos volume. Favoriting a *shared* photo needs the photo re-encrypted
-    /// for our timeline root, which is not ported yet and fails that update.
+    /// `favorite` endpoint. A photo that is not in our timeline, because it is
+    /// shared with us or only in an album, is sent along re-encrypted for the
+    /// timeline, with its related photos; that needs the photo's SHA-1 in its
+    /// attributes. An account without a photos volume gets one.
     /// Removing `Favorite` goes through the ordinary tag-removal endpoint.
     pub async fn update_photos(
         &self,

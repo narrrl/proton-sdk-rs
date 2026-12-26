@@ -720,6 +720,58 @@ pub struct CopyLinkRequest {
     pub name_hash: String,
 }
 
+/// `POST photos/volumes/{vid}/links/{lid}/favorite` for a photo that is not in
+/// our timeline root: the photo re-encrypted for that root (C#
+/// `FavoritePhotoRequest`). A photo already there is favorited with an empty
+/// object instead.
+#[derive(Debug, Serialize)]
+pub struct FavoritePhotoRequest {
+    #[serde(rename = "PhotoData")]
+    pub photo_data: FavoritePhotoData,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FavoritePhotoData {
+    #[serde(flatten)]
+    pub link: FavoritePhotoLink,
+    #[serde(rename = "RelatedPhotos")]
+    pub related_photos: Vec<FavoriteRelatedPhoto>,
+}
+
+/// One related photo (C# `FavoriteRelatedPhotoItem`).
+#[derive(Debug, Serialize)]
+pub struct FavoriteRelatedPhoto {
+    #[serde(rename = "LinkID")]
+    pub link_id: LinkId,
+    #[serde(flatten)]
+    pub link: FavoritePhotoLink,
+}
+
+/// What the favorite endpoint wants of the main photo and of a related one.
+#[derive(Debug, Serialize)]
+pub struct FavoritePhotoLink {
+    /// Name hash under the timeline root's hash key.
+    #[serde(rename = "Hash")]
+    pub name_hash: String,
+    #[serde(rename = "Name")]
+    pub name: String,
+    #[serde(rename = "NameSignatureEmail")]
+    pub name_signature_email: String,
+    #[serde(rename = "NodePassphrase")]
+    pub passphrase: String,
+    #[serde(rename = "ContentHash")]
+    pub content_hash: String,
+    /// Sent only for an anonymously signed photo, together with
+    /// `SignatureEmail`.
+    #[serde(
+        rename = "NodePassphraseSignature",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub passphrase_signature: Option<String>,
+    #[serde(rename = "SignatureEmail", skip_serializing_if = "Option::is_none")]
+    pub signature_email: Option<String>,
+}
+
 /// `POST`/`DELETE photos/volumes/{vid}/links/{lid}/tags` (C# `PhotoTagsRequest`).
 #[derive(Debug, Serialize)]
 pub struct PhotoTagsRequest {
@@ -735,6 +787,15 @@ pub struct LinkDto {
     pub link_type: i32,
     #[serde(rename = "ParentLinkID")]
     pub parent_id: Option<LinkId>,
+    /// The albums a photo is in, copied from its `Photo` block when the link is
+    /// fetched. The API hides the parent of a photo in an album shared with us;
+    /// the album's key opens the photo then.
+    #[serde(skip)]
+    pub album_ids: Vec<LinkId>,
+    /// The share this link is the root of, copied from its `Sharing` block. Its
+    /// key opens a link that comes without a parent.
+    #[serde(skip)]
+    pub share_id: Option<ShareId>,
     #[serde(rename = "State")]
     pub state: i32,
     #[serde(rename = "CreateTime")]

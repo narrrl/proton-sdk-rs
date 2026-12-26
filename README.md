@@ -270,7 +270,7 @@ neither upstream SDK, original to `proton-sdk-rs` · ❌ not implemented.
 | | Move Operations | ✅ | Same-volume move. Batch moves are chunked automatically, one outcome per node. |
 | | Server-side Copy | 🟦 | `copy_node` copies a file or a whole folder on the server, optionally under a new name and onto another volume; no bytes pass through the client. |
 | | Folder Size | 🟦 | `get_folder_size` asks the server for a folder's total size (encrypted bytes) and descendant count, trashed nodes included. |
-| | Cross-volume Move | ❌ | Not supported here, and not by `proton-drive-linux` either — the C# public API throws `NotImplementedException`, and a cross-volume move means re-uploading content under the destination volume's keys. |
+| | Cross-volume Move | ❌ | A move stays within one volume, as in both upstream SDKs. `copy_node` can put a copy on another volume without re-uploading it; the copy is a new node with a new UID, and the original stays. |
 | **Events / Sync** | Event Enumeration | ✅ | `enumerate_events` + `latest_event_id` per volume scope; `invalidate_caches_for_event` keeps the entity cache coherent. |
 | | Lost Access | ✅ | A volume closed to the account reports `DriveEvent::ScopeAccessLost`, and the poll loop ends. |
 | | Account Events | 🟦 | `enumerate_account_events` says when something was shared with the account or taken back (`SharedWithMeUpdated`). |
@@ -309,10 +309,10 @@ neither upstream SDK, original to `proton-sdk-rs` · ❌ not implemented.
 | | Photo Uploads | ✅ | Uploading photos with `PhotoUploadMetadata` (capture time, tags, grouping, location, size and duration). |
 | | Photo Size & Duration | 🟦 | `PhotoProperties::media`, with `display_size` turned by the camera's orientation: enough to lay out a gallery before a picture is loaded. |
 | | Albums (read) | ✅ | List albums (`enumerate_album_node_uids`) and their photos (`enumerate_album`); album nodes carry `Node::album`. |
-| | Photo Tags | ✅ | Add/remove classification tags (`update_photos`, or `update_photos_streaming` for per-photo outcomes as they finish); `Favorite` on photos in our own timeline. |
+| | Photo Tags | ✅ | Add/remove classification tags (`update_photos`, or `update_photos_streaming` for per-photo outcomes as they finish). |
 | | Shared Photos | ✅ | Photos/albums shared *with* us (`enumerate_shared_with_me_node_uids`, `enumerate_shared_with_me_album_uids`) and by us (`enumerate_shared_node_uids`). |
 | | Duplicate Detection | ✅ | `find_duplicates` matches candidates on name/content HMAC before re-uploading. |
-| | Favorite Shared Photos | ❌ | Needs the photo re-encrypted for our timeline root; not ported (upstream `03b1cb7f`). |
+| | Favorite Shared Photos | ✅ | `update_photos` with `Favorite` on a photo shared with us, or only in an album, sends it along re-encrypted for our timeline, with its related photos. Proton refuses it for a photo that is shared by itself, outside of an album. |
 | | Save to Timeline | ✅ | `save_photos_to_timeline` moves photos already on our photos volume into the timeline root and copies cross-volume ones (from albums shared with us). |
 | | Album Writes | ✅ | `create_album`, `rename_album`, `set_album_cover`, `add_photos_to_album` (photos from another volume are copied in), `remove_photos_from_album`, `delete_album`, and `delete_album_saving_photos`, which first saves photos that are only in the album to the timeline. |
 | | Photos Volume Create | ✅ | `get_or_create_photos_root` creates the photos volume on first use. |
@@ -428,6 +428,8 @@ Then run:
 # Run tests sequentially using a single thread (to prevent TOTP overlap and anti-abuse limits)
 PROTON_TOTP_SECRET=your_base32_totp_secret cargo test -p proton-drive-rs --test 'live_*' -- --ignored --nocapture --test-threads=1
 ```
+
+`live_two_accounts` also needs a second account, which shares things with the first. Set `PROTON_SECOND_ACCOUNT` to the path of its `.env` file; without it these tests are skipped. In a debug build, set `RUST_MIN_STACK=33554432` as well.
 
 ---
 
