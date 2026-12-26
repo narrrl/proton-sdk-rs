@@ -1967,7 +1967,7 @@ dependencies = [
 
 [[package]]
 name = "proton-drive-rs"
-version = "0.19.1"
+version = "0.19.2"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1993,7 +1993,7 @@ dependencies = [
 
 [[package]]
 name = "proton-sdk"
-version = "0.19.1"
+version = "0.19.2"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -2015,7 +2015,9 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_repr",
+ "sha1",
  "sha2",
+ "subtle",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

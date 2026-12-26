@@ -9,8 +9,18 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+## [0.19.2] — 2026-12-26
+
+### Added
+
+- `ContentKey::decrypt_block_owned` takes the ciphertext and decrypts it in its own buffer.
+
 ### Changed
 
+- **Blocks are decrypted where they are.** A block of 4 MiB went through 28 MiB of fresh
+  memory, which cost more time than the cryptography. Downloads and range reads now need
+  none of it. The integrity check comes first as before, and a block of an unusual shape,
+  or an AEAD one, still goes through rPGP.
 - **Full listings use all cores.** `enumerate_nodes` opened the content key and the
   attributes of every file on the one thread that polls the listing.
 - A light listing of a public link no longer decrypts a whole batch of names on the

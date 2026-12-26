@@ -24,6 +24,7 @@ use pgp::types::{
 
 use super::encrypt::{RecipientOp, recipient_encryption_key, recipient_encryption_key_public};
 use super::errors::CryptoError;
+use super::in_place::{self, Opened};
 use super::keys::PrivateKey;
 use super::verify::PublicKey;
 
@@ -138,7 +139,7 @@ impl ContentKey {
     /// content key: SEIPDv1 for a legacy key, SEIPDv2 (AES-256-GCM) for an AEAD
     /// key. Shared by [`encrypt_block`](Self::encrypt_block) and
     /// [`encrypt_thumbnail`](Self::encrypt_thumbnail).
-    fn seal_seipd(&self, inner: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    pub(super) fn seal_seipd(&self, inner: &[u8]) -> Result<Vec<u8>, CryptoError> {
         let (sym_alg, key) = self.session_parts()?;
         let mut rng = rand::rng();
 
@@ -353,26 +354,38 @@ impl ContentKey {
     /// rejects a message that *starts* with a SEIPD packet, so we parse packets
     /// directly, locate the SEIPD (tolerating a leading PKESK, e.g. a full
     /// round-trip message), and decrypt it with the supplied session key.
+    ///
+    /// A caller that owns the ciphertext and is done with it saves a copy with
+    /// [`decrypt_block_owned`](Self::decrypt_block_owned).
     pub fn decrypt_block(&self, ciphertext: &[u8]) -> Result<Bytes, CryptoError> {
-        let inner = self.decrypt_seipd(ciphertext)?;
-
-        // A content block's payload is a single literal-data packet.
-        let mut inner_parser = PacketParser::new(Cursor::new(&inner));
-        let literal = inner_parser
-            .next()
-            .ok_or_else(|| CryptoError::Parse("block payload is empty".into()))?
-            .map_err(|e| CryptoError::Parse(format!("block payload packet: {e}")))?;
-        match literal {
-            // `into_bytes`, not `data().to_vec()`: the literal packet already
-            // owns its payload as `Bytes`, and a block is 4 MiB — copying it out
-            // doubled the peak footprint of every block delivered, times the ten
-            // a download has in flight.
-            Packet::LiteralData(data) => Ok(data.into_bytes()),
-            other => Err(CryptoError::Parse(format!(
-                "block payload is not literal data: {:?}",
-                other.tag()
-            ))),
+        if self.is_aead() {
+            return self.decrypt_block_rpgp(ciphertext);
         }
+        self.decrypt_legacy_block(ciphertext.to_vec())
+    }
+
+    /// As [`decrypt_block`](Self::decrypt_block), decrypting in the buffer that
+    /// `ciphertext` came in if nothing else holds it. The result then keeps that
+    /// buffer, a few bytes larger than the content.
+    pub fn decrypt_block_owned(&self, ciphertext: Bytes) -> Result<Bytes, CryptoError> {
+        if self.is_aead() {
+            return self.decrypt_block_rpgp(&ciphertext);
+        }
+        self.decrypt_legacy_block(ciphertext.into())
+    }
+
+    fn decrypt_legacy_block(&self, block: Vec<u8>) -> Result<Bytes, CryptoError> {
+        let (sym_alg, key) = self.session_parts()?;
+        match in_place::open(sym_alg, key, block)? {
+            Opened::Content(content) => Ok(content),
+            Opened::Payload(payload) => literal_content(&payload),
+            Opened::Untouched(block) => self.decrypt_block_rpgp(&block),
+        }
+    }
+
+    /// Decrypt a block of any kind through rPGP.
+    pub(super) fn decrypt_block_rpgp(&self, ciphertext: &[u8]) -> Result<Bytes, CryptoError> {
+        literal_content(&self.decrypt_seipd(ciphertext)?)
     }
 
     /// Decrypt an inline-signed thumbnail block under this content key.
@@ -437,6 +450,26 @@ impl ContentKey {
         seipd
             .decrypt(key, Some(sym_alg), Seipdv1ReadMode::default())
             .map_err(|e| CryptoError::Decrypt(format!("block: {e}")))
+    }
+}
+
+/// The content of a decrypted block: its payload is a single literal-data packet.
+fn literal_content(payload: &[u8]) -> Result<Bytes, CryptoError> {
+    let mut parser = PacketParser::new(Cursor::new(payload));
+    let literal = parser
+        .next()
+        .ok_or_else(|| CryptoError::Parse("block payload is empty".into()))?
+        .map_err(|e| CryptoError::Parse(format!("block payload packet: {e}")))?;
+    match literal {
+        // `into_bytes`, not `data().to_vec()`: the literal packet already
+        // owns its payload as `Bytes`, and a block is 4 MiB — copying it out
+        // doubled the peak footprint of every block delivered, times the ten
+        // a download has in flight.
+        Packet::LiteralData(data) => Ok(data.into_bytes()),
+        other => Err(CryptoError::Parse(format!(
+            "block payload is not literal data: {:?}",
+            other.tag()
+        ))),
     }
 }
 
