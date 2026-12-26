@@ -40,7 +40,7 @@ pub(crate) async fn decrypt_block_blocking(
     ciphertext: Bytes,
 ) -> Result<Bytes> {
     join_decrypt(tokio::task::spawn_blocking(move || {
-        content_key.decrypt_block(&ciphertext)
+        content_key.decrypt_block_owned(ciphertext)
     }))
     .await
 }
@@ -56,7 +56,7 @@ pub(crate) async fn digest_and_decrypt_block_blocking(
     let handle = tokio::task::spawn_blocking(move || {
         let digest = Sha256::digest(&ciphertext).to_vec();
         content_key
-            .decrypt_block(&ciphertext)
+            .decrypt_block_owned(ciphertext)
             .map(|pt| (digest, pt))
     });
 

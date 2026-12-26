@@ -9,6 +9,7 @@ mod content;
 mod derive;
 mod encrypt;
 mod errors;
+mod in_place;
 mod keys;
 mod messages;
 mod srp;

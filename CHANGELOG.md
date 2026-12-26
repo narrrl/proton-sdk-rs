@@ -9,6 +9,17 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+### Added
+
+- `ContentKey::decrypt_block_owned` takes the ciphertext and decrypts it in its own buffer.
+
+### Changed
+
+- **Blocks are decrypted where they are.** A block of 4 MiB went through 28 MiB of fresh
+  memory, which cost more time than the cryptography. Downloads and range reads now need
+  none of it. The integrity check comes first as before, and a block of an unusual shape,
+  or an AEAD one, still goes through rPGP.
+
 ## [0.19.1] — 2026-12-26
 
 ### Added
