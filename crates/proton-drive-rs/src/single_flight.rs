@@ -85,6 +85,7 @@ fn share_error(error: &ProtonError) -> ProtonError {
         ProtonError::Transport(e) => ProtonError::Transport(e.clone()),
         ProtonError::Crypto(e) => ProtonError::Crypto(e.clone()),
         ProtonError::KeysLocked => ProtonError::KeysLocked,
+        ProtonError::Integrity(message) => ProtonError::Integrity(message.clone()),
         ProtonError::InvalidOperation(message) => ProtonError::InvalidOperation(message.clone()),
         ProtonError::Serialization(e) => ProtonError::invalid_operation(e.to_string()),
     }

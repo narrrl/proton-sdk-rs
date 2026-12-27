@@ -968,6 +968,7 @@ impl ProtonDrivePublicLinkClient {
             revision_id,
             content_key,
             blocks,
+            None,
             block_sizes,
         ))
     }

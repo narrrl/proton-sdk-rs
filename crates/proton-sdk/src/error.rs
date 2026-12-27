@@ -35,6 +35,12 @@ pub enum ProtonError {
     #[error("none of the account's keys could be unlocked with this password")]
     KeysLocked,
 
+    /// Content is not what its author signed: the signature is missing or
+    /// wrong, or a block does not match the digest that was signed. Permanent,
+    /// and the content must not be used.
+    #[error("content failed its integrity check: {0}")]
+    Integrity(String),
+
     /// The SDK was used in a way that violates an invariant.
     #[error("invalid operation: {0}")]
     InvalidOperation(String),
@@ -69,6 +75,7 @@ impl ProtonError {
             Self::Serialization(_)
             | Self::Crypto(_)
             | Self::KeysLocked
+            | Self::Integrity(_)
             | Self::InvalidOperation(_) => false,
         }
     }
