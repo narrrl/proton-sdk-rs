@@ -1022,6 +1022,9 @@ pub struct BlockDto {
     /// Per-block storage authorization token (`pm-storage-token` header).
     #[serde(rename = "Token")]
     pub token: String,
+    /// Base64 SHA-256 digest of the block's ciphertext (manifest input).
+    #[serde(rename = "Hash", default)]
+    pub hash_digest: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

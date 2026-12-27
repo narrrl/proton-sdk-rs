@@ -4,6 +4,8 @@
 //! `blockIndex.ts`: resolve a revision's keys and block table once, then serve
 //! arbitrary plaintext ranges by fetching only the blocks that overlap them.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use proton_sdk::crypto::ContentKey;
@@ -15,6 +17,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock};
 
 use crate::dtos::BlockDto;
+use crate::integrity::SignedDigests;
 use crate::transport::{BLOCK_PAGE_SIZE, RevisionTransport};
 
 /// Content blocks fetched concurrently within a single file.
@@ -45,22 +48,27 @@ pub(crate) async fn decrypt_block_blocking(
     .await
 }
 
-/// As [`decrypt_block_blocking`], but also returns the SHA-256 of the
-/// *ciphertext* — the download manifest's per-block input. Hashing 4 MiB is
-/// itself CPU-bound, so it rides along in the same blocking task rather than
-/// costing a second hop.
-pub(crate) async fn digest_and_decrypt_block_blocking(
+/// As [`decrypt_block_blocking`], but first checks the SHA-256 of the
+/// *ciphertext* against the digest the author signed for block `index`, so
+/// nothing unauthenticated is decrypted or handed out. Hashing 4 MiB is itself
+/// CPU-bound, so it rides along in the same blocking task rather than costing a
+/// second hop.
+pub(crate) async fn verify_and_decrypt_block_blocking(
     content_key: ContentKey,
     ciphertext: Bytes,
-) -> Result<(Vec<u8>, Bytes)> {
-    let handle = tokio::task::spawn_blocking(move || {
-        let digest = Sha256::digest(&ciphertext).to_vec();
-        content_key
-            .decrypt_block_owned(ciphertext)
-            .map(|pt| (digest, pt))
-    });
-
-    join_decrypt(handle).await
+    digests: Arc<SignedDigests>,
+    index: usize,
+) -> Result<Bytes> {
+    tokio::task::spawn_blocking(move || {
+        if digests.get(index) != Some(Sha256::digest(&ciphertext).as_slice()) {
+            return Err(ProtonError::Integrity(format!(
+                "block {index} is not the one that was signed"
+            )));
+        }
+        Ok(content_key.decrypt_block_owned(ciphertext)?)
+    })
+    .await
+    .map_err(|e| ProtonError::invalid_operation(format!("block decrypt task failed: {e}")))?
 }
 
 /// Await a blocking decrypt task, mapping both the join failure and the crypto
@@ -131,9 +139,10 @@ struct BlockPage {
 /// identical for a seekable [`RevisionReader`] and for a whole-file download, so
 /// it lives here and both go through it.
 ///
-/// The table is kept by page. A reader starts with the first and the last one
-/// and loads the others when it gets there, and an expired URL costs its page,
-/// not the whole table.
+/// The table is kept by page. A reader on a public link starts with the first
+/// and the last one and loads the others when it gets there. Any other has the
+/// whole table, which the author's signature covers. An expired URL costs its
+/// page, not the whole table.
 pub(crate) struct BlockTargets {
     transport: RevisionTransport,
     uid: NodeUid,
@@ -297,6 +306,9 @@ pub struct RevisionReader {
     /// The block table and its expired-URL recovery, shared with the whole-file
     /// download path.
     targets: BlockTargets,
+    /// What the author signed. `None` for an anonymous visitor of a public link,
+    /// who cannot look up the author's keys.
+    digests: Option<Arc<SignedDigests>>,
     /// Plaintext size of each block, in block order.
     block_sizes: Vec<u64>,
     file_size: u64,
@@ -309,6 +321,7 @@ impl RevisionReader {
         revision_id: String,
         content_key: ContentKey,
         blocks: Vec<BlockDto>,
+        digests: Option<SignedDigests>,
         block_sizes: Vec<u64>,
     ) -> Self {
         let file_size = block_sizes.iter().sum();
@@ -323,6 +336,7 @@ impl RevisionReader {
             transport,
             content_key,
             targets,
+            digests: digests.map(Arc::new),
             block_sizes,
             file_size,
         }
@@ -357,11 +371,10 @@ impl RevisionReader {
     /// fetched, and they are fetched up to
     /// `MAX_CONCURRENT_BLOCK_DOWNLOADS` at a time.
     ///
-    /// A partial read cannot recompute the content manifest, so — as with
-    /// [`ProtonDriveClient::download_range`](crate::ProtonDriveClient::download_range)
-    /// — manifest-signature verification is skipped. Use
-    /// [`ProtonDriveClient::download_file_to`](crate::ProtonDriveClient::download_file_to)
-    /// when the whole file is wanted and authenticity should be checked.
+    /// Each block is checked against the digest its author signed, so a partial
+    /// read is as authentic as a whole download. A reader opened through a public
+    /// link cannot do that; see
+    /// [`ProtonDrivePublicLinkClient::download_file`](crate::ProtonDrivePublicLinkClient::download_file).
     pub async fn read_at(&self, offset: u64, length: u64) -> Result<Vec<u8>> {
         if length == 0 || offset >= self.file_size {
             return Ok(Vec::new());
@@ -413,7 +426,14 @@ impl RevisionReader {
 
         let ciphertext = self.targets.ciphertext(index).await?;
 
-        let plaintext = decrypt_block_blocking(self.content_key.clone(), ciphertext).await?;
+        let content_key = self.content_key.clone();
+        let plaintext = match &self.digests {
+            Some(digests) => {
+                verify_and_decrypt_block_blocking(content_key, ciphertext, digests.clone(), index)
+                    .await?
+            }
+            None => decrypt_block_blocking(content_key, ciphertext).await?,
+        };
         Ok((plaintext, permit))
     }
 }
@@ -469,6 +489,69 @@ fn is_expired_block_url(error: &ProtonError) -> bool {
 mod tests {
     use super::*;
     use crate::client::test_server::client_answering_at;
+
+    /// Serve `body` as a storage block, and read it through a reader whose
+    /// author signed `signed`.
+    async fn read_block(key: &ContentKey, body: Vec<u8>, signed: &[u8]) -> Result<Vec<u8>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.read(&mut [0u8; 4096]).await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+            }
+        });
+        let http = proton_sdk::http::ApiHttpClient::new(
+            proton_sdk::config::ProtonClientConfiguration::new("test@1.0")
+                .with_base_url(&base)
+                .with_retry_policy(proton_sdk::config::RetryPolicy::disabled()),
+            "session".into(),
+            proton_sdk::http::Tokens {
+                access_token: String::new(),
+                refresh_token: String::new(),
+            },
+        )
+        .unwrap();
+        let block = BlockDto {
+            index: 1,
+            bare_url: format!("{base}block"),
+            token: "token".into(),
+            hash_digest: None,
+        };
+        let reader = RevisionReader::new(
+            RevisionTransport::authenticated(http, Arc::new(tokio::sync::Semaphore::new(1))),
+            NodeUid::new("volume".into(), "link".into()),
+            "revision".into(),
+            key.clone(),
+            vec![block],
+            Some(SignedDigests::of(&[signed])),
+            vec![5],
+        );
+        reader.read_at(1, 3).await
+    }
+
+    /// The server can encrypt to the content key only if it has it, but a block
+    /// of another revision, or one it stored twice, decrypts just as well.
+    #[tokio::test]
+    async fn a_range_read_refuses_a_block_its_author_did_not_sign() {
+        let key = ContentKey::generate();
+        let signed = key.encrypt_block(b"hello").unwrap();
+        let swapped = key.encrypt_block(b"evil!").unwrap();
+        assert_eq!(
+            read_block(&key, signed.clone(), &signed).await.unwrap(),
+            b"ell"
+        );
+        assert!(matches!(
+            read_block(&key, swapped, &signed).await,
+            Err(ProtonError::Integrity(_))
+        ));
+    }
 
     /// Assemble a read exactly as [`RevisionReader::read_at`] does: plan the
     /// blocks from what the reader *believes* the sizes are, then splice the
@@ -624,6 +707,7 @@ mod tests {
                 index: index as i32 + 1,
                 bare_url: format!("{base}blob/{index}"),
                 token: "t".into(),
+                hash_digest: None,
             })
             .collect();
         let uid = NodeUid::new("vol".into(), "file".into());

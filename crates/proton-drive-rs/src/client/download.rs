@@ -6,19 +6,17 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use futures::stream;
 use futures::stream::{StreamExt, TryStreamExt};
-use proton_sdk::account::AccountClient;
-use proton_sdk::crypto::{
-    ContentKey, PrivateKey, VerificationKeyRing, VerificationStatus, verify_detached,
-};
+use proton_sdk::crypto::{ContentKey, PrivateKey};
 use proton_sdk::error::{ProtonError, Result};
 use proton_sdk::ids::NodeUid;
 use proton_sdk::telemetry::TelemetryExt;
 
 use super::{ProtonDriveClient, with_head_start};
 use crate::crypto::{decrypt_extended_attributes_verified, decrypt_link_blocking};
-use crate::dtos::{BlockDto, DecryptedCommonExtendedAttributes, RevisionDto, ThumbnailDto};
+use crate::dtos::{BlockDto, DecryptedCommonExtendedAttributes, RevisionDto};
+use crate::integrity::{SignedDigests, authenticate_revision};
 use crate::revision::{
-    BlockTargets, MAX_CONCURRENT_BLOCK_DOWNLOADS, RevisionReader, digest_and_decrypt_block_blocking,
+    BlockTargets, MAX_CONCURRENT_BLOCK_DOWNLOADS, RevisionReader, verify_and_decrypt_block_blocking,
 };
 use crate::transport::rank_block_sizes;
 
@@ -29,16 +27,6 @@ struct ResolvedRevision {
     content_key: ContentKey,
     revision: RevisionDto,
     blocks: Vec<BlockDto>,
-}
-
-/// How much of a revision's block table to fetch up front.
-#[derive(Clone, Copy)]
-enum Blocks {
-    /// All of it, for a download of the whole file.
-    All,
-    /// The first page, for a reader: see
-    /// [`RevisionTransport::reader_blocks`](crate::transport::RevisionTransport::reader_blocks).
-    FirstPage,
 }
 
 impl ProtonDriveClient {
@@ -54,14 +42,11 @@ impl ProtonDriveClient {
     /// Mirrors C# `FileDownloader` + `RevisionReader`: resolve the node key,
     /// decrypt the content key, then for each block fetch its ciphertext from
     /// block storage, decrypt it with the content session key, and write the
-    /// plaintext out — accumulating the content manifest (thumbnail digests
-    /// followed by per-block SHA-256 digests) for an authenticity check.
+    /// plaintext out.
     ///
-    /// Manifest-signature verification is non-fatal metadata (see
-    /// `verify_manifest`): anonymous signatures verify against the node key,
-    /// and named signatures resolve the author's public keys via
-    /// `core/v4/keys/all` ([`AccountClient::public_keys`]). The resulting
-    /// [`VerificationStatus`] is logged; a failure does not abort the download.
+    /// The author's signature over the content is checked first and every block
+    /// against it (see the `integrity` module). Content that fails is refused with
+    /// [`ProtonError::Integrity`] and never written to `output`.
     pub async fn download_file_to<W: std::io::Write>(
         &self,
         uid: &NodeUid,
@@ -76,7 +61,7 @@ impl ProtonDriveClient {
 
     /// Download one revision of a file whole: `revision_id`, or the active one
     /// when it is `None`. Every whole-file download goes through here, so all
-    /// of them fetch blocks concurrently and check the content manifest.
+    /// of them fetch blocks concurrently and refuse unsigned content.
     /// Returns the number of content blocks.
     pub(super) async fn download_whole<W: std::io::Write>(
         &self,
@@ -91,23 +76,11 @@ impl ProtonDriveClient {
             content_key,
             revision,
             blocks,
-        } = self
-            .resolve_revision(uid, revision_id, for_photos, Blocks::All)
-            .await?;
+        } = self.resolve_revision(uid, revision_id, for_photos).await?;
 
-        // Manifest: thumbnail digests (ordered by type) then block digests in order.
-        let mut manifest = Vec::new();
-        let mut thumbnails: Vec<&ThumbnailDto> = revision.thumbnails.iter().collect();
-        thumbnails.sort_by_key(|t| t.thumbnail_type);
-        for thumb in thumbnails {
-            if let Some(hash_b64) = &thumb.hash_digest {
-                let digest = BASE64.decode(hash_b64.trim()).map_err(|e| {
-                    ProtonError::invalid_operation(format!("decode thumbnail digest: {e}"))
-                })?;
-                manifest.extend_from_slice(&digest);
-            }
-        }
-
+        // Before any content is written, so `output` never holds bytes the author
+        // did not sign.
+        let digests = authenticate_revision(&self.account, &revision, &blocks, &node_key).await?;
         let block_count = blocks.len();
         let targets = Arc::new(BlockTargets::new(
             self.revision_transport(),
@@ -116,10 +89,8 @@ impl ProtonDriveClient {
             blocks,
             block_count,
         ));
-        self.write_content_blocks(targets, block_count, &content_key, &mut manifest, output)
+        self.write_content_blocks(targets, block_count, &content_key, digests, output)
             .await?;
-
-        verify_manifest(&self.account, &revision, &node_key, &manifest).await;
         Ok(block_count)
     }
 
@@ -164,23 +135,13 @@ impl ProtonDriveClient {
             content_key,
             revision,
             blocks,
-        } = self
-            .resolve_revision(uid, revision_id, false, Blocks::FirstPage)
-            .await?;
+        } = self.resolve_revision(uid, revision_id, false).await?;
         let common = self.revision_attributes(&node_key, &revision).await;
-        let (blocks, block_count) = self
-            .revision_transport()
-            .reader_blocks(
-                &uid.volume_id,
-                &uid.link_id,
-                &revision_id,
-                blocks,
-                common.as_ref(),
-            )
-            .await?;
-        timer.attr("block_count", block_count);
-
-        let block_sizes = rank_block_sizes(common.as_ref(), &revision.id, block_count)?;
+        timer.attr("block_count", blocks.len());
+        let block_sizes = rank_block_sizes(common.as_ref(), &revision.id, blocks.len())?;
+        // The signature covers the digests of all blocks, so this is why a reader
+        // needs the whole block table, also for the first byte.
+        let digests = authenticate_revision(&self.account, &revision, &blocks, &node_key).await?;
 
         timer.success();
         Ok(RevisionReader::new(
@@ -189,18 +150,18 @@ impl ProtonDriveClient {
             revision_id,
             content_key,
             blocks,
+            Some(digests),
             block_sizes,
         ))
     }
 
-    /// Resolve what reading a revision needs: its keys and its block table, or
-    /// the first page of it. `revision_id` names the revision, or `None` the file's active one.
+    /// Resolve what reading a revision needs: its keys and its block table.
+    /// `revision_id` names the revision, or `None` the file's active one.
     async fn resolve_revision(
         &self,
         uid: &NodeUid,
         revision_id: Option<&str>,
         for_photos: bool,
-        wanted: Blocks,
     ) -> Result<ResolvedRevision> {
         // The block table and the link details are a round trip each, and the
         // table needs only the revision id. That is known when the caller names
@@ -216,7 +177,10 @@ impl ProtonDriveClient {
                 for_photos,
             ),
             expected,
-            |id| async move { self.revision_blocks(uid, &id, wanted).await },
+            |id| async move {
+                self.fetch_revision_blocks(&uid.volume_id, &uid.link_id, &id)
+                    .await
+            },
         )
         .await?;
         let detail = details
@@ -255,7 +219,10 @@ impl ProtonDriveClient {
         // fetched for another one is dropped.
         let (revision, blocks) = match early {
             Some((id, table)) if id == revision_id => table,
-            _ => self.revision_blocks(uid, &revision_id, wanted).await?,
+            _ => {
+                self.fetch_revision_blocks(&uid.volume_id, &uid.link_id, &revision_id)
+                    .await?
+            }
         };
 
         Ok(ResolvedRevision {
@@ -265,28 +232,6 @@ impl ProtonDriveClient {
             revision,
             blocks,
         })
-    }
-
-    async fn revision_blocks(
-        &self,
-        uid: &NodeUid,
-        revision_id: &str,
-        wanted: Blocks,
-    ) -> Result<(RevisionDto, Vec<BlockDto>)> {
-        match wanted {
-            Blocks::All => {
-                self.fetch_revision_blocks(&uid.volume_id, &uid.link_id, revision_id)
-                    .await
-            }
-            Blocks::FirstPage => {
-                let mut revision = self
-                    .revision_transport()
-                    .block_page(&uid.volume_id, &uid.link_id, revision_id, 0)
-                    .await?;
-                let blocks = std::mem::take(&mut revision.blocks);
-                Ok((revision, blocks))
-            }
-        }
     }
 
     /// Download and decrypt only the plaintext byte range `[offset, offset + length)`
@@ -301,9 +246,8 @@ impl ProtonDriveClient {
     /// The range is clamped to the file's length, so a read at or past EOF
     /// yields fewer bytes (or none).
     ///
-    /// Unlike [`download_file_to`](Self::download_file_to), a partial read
-    /// cannot recompute the full content manifest, so manifest-signature
-    /// verification is skipped.
+    /// Content that its author did not sign is refused, as in
+    /// [`download_file_to`](Self::download_file_to).
     pub async fn download_range(&self, uid: &NodeUid, offset: u64, length: u64) -> Result<Vec<u8>> {
         let mut timer = self.telemetry.start("download_range");
         let reader = self.open_revision(uid).await?;
@@ -329,8 +273,8 @@ impl ProtonDriveClient {
 
     /// Download a specific revision's plaintext.
     ///
-    /// Blocks are fetched concurrently and the content manifest is checked as in
-    /// [`download_file_to`](Self::download_file_to).
+    /// Blocks are fetched concurrently, and content that its author did not sign
+    /// is refused, as in [`download_file_to`](Self::download_file_to).
     pub async fn download_revision(
         &self,
         file_uid: &NodeUid,
@@ -412,21 +356,21 @@ impl ProtonDriveClient {
 
     /// Fetch every block of a revision (paginated), returning the revision
     /// metadata plus the contiguous, index-sorted block list.
-    /// Fetch every content block, decrypt it, write the plaintext to `output`
-    /// and append the ciphertext digest to `manifest`.
+    /// Fetch every content block, check it against `digests`, decrypt it and
+    /// write the plaintext to `output`.
     ///
     /// Blocks are fetched [`MAX_CONCURRENT_BLOCK_DOWNLOADS`] at a time and
-    /// decrypted off-runtime, but are consumed strictly in index order: both the
-    /// manifest (whose signature is checked over the concatenated digests) and
-    /// `output` depend on that ordering.
+    /// decrypted off-runtime, but are consumed strictly in index order, which
+    /// `output` depends on.
     pub(super) async fn write_content_blocks<W: std::io::Write>(
         &self,
         targets: Arc<BlockTargets>,
         block_count: usize,
         content_key: &ContentKey,
-        manifest: &mut Vec<u8>,
+        digests: SignedDigests,
         output: &mut W,
     ) -> Result<()> {
+        let digests = Arc::new(digests);
         // Each fetch owns an `Arc` of the block table rather than borrowing it.
         // Borrowing here makes the resulting future carry a higher-ranked
         // lifetime that `tokio::spawn` rejects ("implementation of `FnOnce` is
@@ -436,6 +380,7 @@ impl ProtonDriveClient {
         let mut decrypted = stream::iter((0..block_count).map(|index| {
             let targets = targets.clone();
             let content_key = content_key.clone();
+            let digests = digests.clone();
             let slots = self.block_slots();
             async move {
                 // The client-wide in-flight block cap. Held across fetch and
@@ -449,60 +394,20 @@ impl ProtonDriveClient {
                 // of a large file outlives its block URLs, and this re-lists the
                 // revision once per expiry instead of failing the transfer.
                 let ciphertext = targets.ciphertext(index).await?;
-                let (digest, plaintext) =
-                    digest_and_decrypt_block_blocking(content_key, ciphertext).await?;
-                Ok::<_, ProtonError>((digest, plaintext, permit))
+                let plaintext =
+                    verify_and_decrypt_block_blocking(content_key, ciphertext, digests, index)
+                        .await?;
+                Ok::<_, ProtonError>((plaintext, permit))
             }
         }))
         .buffered(MAX_CONCURRENT_BLOCK_DOWNLOADS);
 
-        while let Some((digest, plaintext, _permit)) = decrypted.try_next().await? {
+        while let Some((plaintext, _permit)) = decrypted.try_next().await? {
             output
                 .write_all(&plaintext)
                 .map_err(|e| ProtonError::invalid_operation(format!("write block: {e}")))?;
-            manifest.extend_from_slice(&digest);
         }
 
         Ok(())
     }
-}
-
-/// Verify a downloaded revision's content manifest signature, returning the
-/// non-fatal [`VerificationStatus`].
-///
-/// Mirrors C# `RevisionReader.VerifyManifestAsync`: an anonymous (empty
-/// `SignatureEmail`) signer is the node key itself; a named signer is an
-/// address key resolved via `core/v4/keys/all` (`account.public_keys`). A
-/// failed or unverifiable signature is logged but never fatal, matching the
-/// metadata-only verification policy.
-pub(super) async fn verify_manifest(
-    account: &AccountClient,
-    revision: &RevisionDto,
-    node_key: &PrivateKey,
-    manifest: &[u8],
-) -> VerificationStatus {
-    let Some(signature) = &revision.manifest_signature else {
-        tracing::debug!("revision has no manifest signature; skipping integrity check");
-        return VerificationStatus::NotSigned;
-    };
-
-    let email = revision.signature_email.as_deref().unwrap_or("");
-    let ring = if email.is_empty() {
-        VerificationKeyRing::from_private(node_key)
-    } else {
-        VerificationKeyRing::from_public_keys(&account.public_keys(email).await)
-    };
-
-    let status = verify_detached(signature, manifest, &ring);
-    match status {
-        VerificationStatus::Ok => tracing::debug!("manifest signature verified"),
-        VerificationStatus::NoVerifier => {
-            tracing::warn!(email, "no verification key for manifest signature")
-        }
-        VerificationStatus::Failed => {
-            tracing::warn!(email, "manifest signature verification failed")
-        }
-        VerificationStatus::NotSigned => {}
-    }
-    status
 }

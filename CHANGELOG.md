@@ -9,6 +9,28 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+## [0.20.0] — 2026-12-27
+
+### Security
+
+- **Content its author did not sign is refused.** The signature over a file's content was
+  checked only after a whole download, and a failure was only logged. `open_revision` and
+  `download_range` did not check it. Now every download and every reader checks it before any
+  content is handed out, and each block against its signed digest. A failure is the new
+  `ProtonError::Integrity`. Reading through a public link is unchanged: a visitor cannot look
+  up the author's keys.
+
+### Added
+
+- `AccountClient::author_keys`, as `public_keys`, but a lookup that failed is an error.
+
+### Changed
+
+- **Breaking:** `ProtonError` has the new variant `Integrity`, which an exhaustive `match` has to name.
+- A file that is not signed, or whose author has no usable key any more, is an error to read.
+- A reader of a file over 200 MB lists all its blocks when it is opened, as the signature
+  covers them all. A reader on a public link still starts with the first and the last page.
+
 ## [0.19.2] — 2026-12-26
 
 ### Added
