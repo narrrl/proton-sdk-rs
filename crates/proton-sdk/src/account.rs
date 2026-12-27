@@ -361,6 +361,28 @@ impl AccountClient {
         keys.clone()
     }
 
+    /// As [`public_keys`](Self::public_keys), but a lookup that failed is an
+    /// error. For a check that decides whether content may be used: a lost
+    /// connection is then not mistaken for an author without keys.
+    pub async fn author_keys(&self, email: &str) -> Result<Vec<PublicKey>> {
+        // Shares a lookup already under way. The cache holds only answers of
+        // the server, so an address missing from it is one that was not
+        // answered for, and is asked for again.
+        let keys = self.public_keys(email).await;
+        if !keys.is_empty()
+            || self
+                .inner
+                .cache
+                .lock()
+                .await
+                .public_keys
+                .contains_key(email)
+        {
+            return Ok(keys);
+        }
+        self.fetch_public_keys(email).await
+    }
+
     async fn look_up_public_keys(&self, email: &str) -> Vec<PublicKey> {
         match self.fetch_public_keys(email).await {
             Ok(keys) => keys,

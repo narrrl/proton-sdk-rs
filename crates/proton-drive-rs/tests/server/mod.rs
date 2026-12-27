@@ -21,6 +21,7 @@ use proton_sdk::crypto::{GeneratedNodeKey, PrivateKey, generate_node_key};
 use proton_sdk::ids::{SessionId, UserId};
 use proton_sdk::session::{PasswordMode, ProtonApiSession, ResumeParameters};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -81,6 +82,8 @@ pub struct Network {
 #[derive(Default)]
 struct State {
     older: bool,
+    /// The public key of the account, which signs all it uploads.
+    author: String,
     base: String,
     share: Option<Value>,
     root: Option<Value>,
@@ -96,6 +99,9 @@ struct State {
     children: HashMap<String, Vec<String>>,
     blocks: HashMap<String, BTreeMap<i64, String>>,
     blobs: HashMap<String, Arc<Vec<u8>>>,
+    /// What is handed out for a blob in place of its content.
+    lies: HashMap<String, Arc<Vec<u8>>>,
+    failed_lookups: Vec<&'static str>,
     seals: HashMap<String, Value>,
     next: usize,
     stored: usize,
@@ -150,6 +156,7 @@ impl Server {
         let base = format!("http://{}/", listener.local_addr().unwrap());
         let state = Arc::new(Mutex::new(State {
             base: base.clone(),
+            author: public_key(&key.locked_armored),
             ..State::default()
         }));
         let network = Arc::new(Mutex::new(network));
@@ -223,6 +230,37 @@ impl Server {
         let link = &mut state.links.get_mut(link).unwrap()["Link"];
         link["SignatureEmail"] = Value::Null;
         link["NodePassphraseSignature"] = Value::Null;
+    }
+
+    /// Hand out the second block of `link` in place of the first, with the
+    /// digest that fits it. With `silently`, only the content is another, and
+    /// the listed digest is still the one that was signed. The blocks of a file
+    /// share a key, so the wrong one decrypts as well as the right one.
+    pub fn swap_first_block(&self, link: &str, silently: bool) {
+        let revision = self.revision_of(link);
+        let mut state = self.state.lock().unwrap();
+        let blocks = &state.blocks[&revision];
+        let (first, second) = (blocks[&1].clone(), blocks[&2].clone());
+        if silently {
+            let content = state.blobs[&second].clone();
+            state.lies.insert(first, content);
+        } else {
+            let blocks = state.blocks.get_mut(&revision).unwrap();
+            blocks.insert(1, second);
+        }
+    }
+
+    /// As if the author had not signed the content of `link`.
+    pub fn drop_content_signature(&self, link: &str) {
+        let revision = self.revision_of(link);
+        let mut state = self.state.lock().unwrap();
+        let seal = state.seals.get_mut(&revision).unwrap();
+        seal["ManifestSignature"] = Value::Null;
+    }
+
+    /// Answer the next `times` lookups of the author's keys with the error `body`.
+    pub fn fail_key_lookups(&self, times: usize, body: &'static str) {
+        self.state.lock().unwrap().failed_lookups = vec![body; times];
     }
 
     /// The favorites and photo copies since the last call.
@@ -344,7 +382,8 @@ fn answer(
     };
     if let Some(id) = path.strip_prefix("storage/") {
         if method == "GET" {
-            return ("200 OK", state.blobs[id].clone(), false);
+            let content = state.lies.get(id).unwrap_or(&state.blobs[id]);
+            return ("200 OK", content.clone(), false);
         }
         // One multipart part: its content is between its head and the last
         // boundary.
@@ -364,8 +403,11 @@ fn answer(
             "Keys": [{ "ID": "key", "PrivateKey": key, "Primary": 1, "Active": 1 }],
         }}),
         ("GET", ["core", "v4", "keys", "all"]) => {
-            let body = br#"{"Code":33102,"Error":"no such address"}"#.to_vec();
-            return ("422 Unprocessable Entity", Arc::new(body), false);
+            if let Some(error) = state.failed_lookups.pop() {
+                let body = Arc::new(error.as_bytes().to_vec());
+                return ("422 Unprocessable Entity", body, false);
+            }
+            json!({ "Address": { "Keys": [{ "Flags": 3, "PublicKey": state.author }] } })
         }
         ("GET", ["core", "v4", "addresses"]) => json!({ "Addresses": [{
             "ID": "address", "Email": "bench@example.com", "Status": 1, "Order": 1,
@@ -584,6 +626,7 @@ fn answer(
                 .filter(|(index, _)| (from..from + size).contains(*index))
                 .map(|(index, blob)| json!({
                     "Index": index, "BareURL": format!("{}storage/{blob}", state.base), "Token": "token",
+                    "Hash": BASE64.encode(Sha256::digest(state.blobs[blob].as_slice())),
                 }))
                 .collect();
             json!({ "Revision": {
@@ -642,6 +685,13 @@ fn rewrap(node: &mut Value, parent: &str, data: &Value) {
         link["NodePassphraseSignature"] = data["NodePassphraseSignature"].clone();
         link["SignatureEmail"] = data["SignatureEmail"].clone();
     }
+}
+
+fn public_key(secret: &str) -> String {
+    use pgp::composed::{ArmorOptions, Deserializable, SignedSecretKey};
+    let (secret, _) = SignedSecretKey::from_string(secret).unwrap();
+    let public = secret.to_public_key();
+    public.to_armored_string(ArmorOptions::default()).unwrap()
 }
 
 fn not_found() -> (&'static str, Arc<Vec<u8>>, bool) {

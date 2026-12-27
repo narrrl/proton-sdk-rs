@@ -39,6 +39,7 @@ mod devices;
 mod dtos;
 mod event_manager;
 mod events;
+mod integrity;
 mod node;
 mod photos;
 mod public_link;

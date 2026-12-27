@@ -36,9 +36,7 @@ fn a_full_listing_keeps_each_file_with_its_own_claims() {
             assert_eq!(*claimed_size, Some(n as i64 + 1));
             let checked = &node.verification;
             assert_eq!(checked.content_key, Some(VerificationStatus::Ok));
-            // This server does not know the keys of the author.
-            let unknown = Some(VerificationStatus::NoVerifier);
-            assert_eq!(checked.extended_attributes, unknown);
+            assert_eq!(checked.extended_attributes, Some(VerificationStatus::Ok));
         }
     });
 }
