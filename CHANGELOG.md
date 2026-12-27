@@ -9,6 +9,8 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+## [0.20.0] — 2026-12-27
+
 ### Security
 
 - **Content its author did not sign is refused.** The signature over a file's content was
@@ -24,6 +26,8 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ### Changed
 
+- **Breaking:** `ProtonError` has the new variant `Integrity`, which an exhaustive `match` has to name.
+- A file that is not signed, or whose author has no usable key any more, is an error to read.
 - A reader of a file over 200 MB lists all its blocks when it is opened, as the signature
   covers them all. A reader on a public link still starts with the first and the last page.
 
