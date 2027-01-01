@@ -9,6 +9,8 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+## [0.20.1] — 2027-01-01
+
 ### Changed
 
 - **Blocks are encrypted where they are built.** A block of 4 MiB took 16 MiB of fresh memory and
