@@ -20,6 +20,7 @@ use pgp::packet::{
 };
 use pgp::types::{
     DecryptionKey, EncryptionKey, EskType, Password, PkeskVersion, Seipdv1ReadMode, StringToKey,
+    Timestamp,
 };
 
 use super::encrypt::{RecipientOp, recipient_encryption_key, recipient_encryption_key_public};
@@ -90,6 +91,13 @@ impl ContentKey {
     /// key. The result is a bare data packet with no ESK, matching Proton's block
     /// format (the session key travels in the file's content key packet).
     pub fn encrypt_block(&self, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        if !self.is_aead() {
+            let (sym_alg, key) = self.session_parts()?;
+            let now = Timestamp::now().as_secs();
+            if let Some(block) = in_place::seal(&mut rand::rng(), sym_alg, key, now, plaintext) {
+                return Ok(block);
+            }
+        }
         let literal = LiteralData::from_bytes(bytes::Bytes::new(), plaintext.to_vec().into())
             .map_err(|e| CryptoError::Encrypt(format!("literal packet: {e}")))?;
         // Sized up front: growing to a 4 MiB block copies it several times over.
@@ -425,7 +433,7 @@ impl ContentKey {
     /// decrypt it under this content key, returning the serialized inner payload.
     /// rPGP's `Message` parser rejects a message that *starts* with a SEIPD
     /// packet, so we parse packets directly.
-    fn decrypt_seipd(&self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    pub(super) fn decrypt_seipd(&self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError> {
         let (sym_alg, key) = self.session_parts()?;
 
         let mut parser = PacketParser::new(Cursor::new(ciphertext));
