@@ -1,4 +1,5 @@
-//! Opens a file block in the buffer it came in.
+//! Opens a file block in the buffer it came in, and seals one in the buffer it
+//! goes out in.
 //!
 //! rPGP copies a block into the packet, into its decryption buffer, into the
 //! output and into the literal packet: 28 MiB of fresh memory for 4 MiB of
@@ -8,11 +9,16 @@
 //! Only the everyday block is handled: AES, SEIPDv1, one literal packet. All of
 //! its framing is checked before the first byte changes, so anything else is
 //! handed back as it came and goes through rPGP.
+//!
+//! Sealing writes such a block. rPGP needs five buffers of its size for that:
+//! the literal packet, its serialized form, the ciphertext, and the output,
+//! which grows while it is written.
 
 use std::ops::Range;
 
 use bytes::Bytes;
 use pgp::crypto::sym::SymmetricKeyAlgorithm;
+use rand::CryptoRng;
 use sha1::{Digest, Sha1};
 use subtle::ConstantTimeEq;
 
@@ -30,6 +36,11 @@ const MDC_HEADER: [u8; 2] = [0xd3, 0x14];
 const SHA1: usize = 20;
 /// The least a sender may put in the first piece of a packet sent in pieces.
 const MIN_FIRST_PIECE: usize = 512;
+
+/// The most the header of a packet takes: the tag and a length of five bytes.
+const HEADER_ROOM: usize = 6;
+/// The body of a literal packet before its content: binary, no file name, date.
+const LITERAL_FIELDS: usize = 6;
 
 /// What became of a block.
 #[derive(Debug)]
@@ -49,15 +60,10 @@ pub(super) fn open(
     key: &[u8],
     mut block: Vec<u8>,
 ) -> Result<Opened, CryptoError> {
-    let aes = matches!(
-        algorithm,
-        SymmetricKeyAlgorithm::AES128
-            | SymmetricKeyAlgorithm::AES192
-            | SymmetricKeyAlgorithm::AES256
-    );
     let Some(pieces) = pieces(&block, SEIPD).filter(|pieces| {
         let length: usize = pieces.iter().map(Range::len).sum();
-        aes && key.len() == algorithm.key_size()
+        is_aes(algorithm)
+            && key.len() == algorithm.key_size()
             && length >= 1 + PREFIX + MDC_HEADER.len() + SHA1
             && block[pieces[0].start] == VERSION
     }) else {
@@ -89,6 +95,83 @@ pub(super) fn open(
         }
         None => Opened::Payload(Bytes::from(block).slice(payload)),
     })
+}
+
+/// Seals `content` as a SEIPDv1 packet around one literal packet dated `date`,
+/// the same bytes that rPGP makes of it, but for the random ones.
+///
+/// `None` if it is not a block for this module: another cipher than AES, a key
+/// that does not fit it, or more than a packet can hold.
+pub(super) fn seal(
+    rng: &mut (impl CryptoRng + ?Sized),
+    algorithm: SymmetricKeyAlgorithm,
+    key: &[u8],
+    date: u32,
+    content: &[u8],
+) -> Option<Vec<u8>> {
+    if !is_aes(algorithm) || key.len() != algorithm.key_size() {
+        return None;
+    }
+    let mut literal = [0; HEADER_ROOM];
+    let literal = header(&mut literal, LITERAL, LITERAL_FIELDS + content.len())?;
+    let payload = literal.len() + LITERAL_FIELDS + content.len();
+    let text = PREFIX + payload + MDC_HEADER.len() + SHA1;
+    let mut seipd = [0; HEADER_ROOM];
+    let seipd = header(&mut seipd, SEIPD, 1 + text)?;
+
+    let mut block = Vec::with_capacity(seipd.len() + 1 + text);
+    block.extend_from_slice(seipd);
+    block.push(VERSION);
+    let start = block.len();
+    let mut prefix = [0; PREFIX];
+    rng.fill_bytes(&mut prefix[..PREFIX - 2]);
+    prefix.copy_within(PREFIX - 4..PREFIX - 2, PREFIX - 2);
+    block.extend_from_slice(&prefix);
+    block.extend_from_slice(literal);
+    block.extend_from_slice(b"b\0");
+    block.extend_from_slice(&date.to_be_bytes());
+    block.extend_from_slice(content);
+    block.extend_from_slice(&MDC_HEADER);
+    let sum = Sha1::digest(&block[start..]);
+    block.extend_from_slice(&sum);
+    // The same as `encrypt_with_iv_regular`, and the faster of the two.
+    algorithm
+        .encrypt_with_iv(key, &[0; 16], &mut block[start..])
+        .ok()?;
+    Some(block)
+}
+
+fn is_aes(algorithm: SymmetricKeyAlgorithm) -> bool {
+    matches!(
+        algorithm,
+        SymmetricKeyAlgorithm::AES128
+            | SymmetricKeyAlgorithm::AES192
+            | SymmetricKeyAlgorithm::AES256
+    )
+}
+
+/// The header of a packet of `length` bytes, written to `room`. `None` if that
+/// is more than a length can say.
+fn header(room: &mut [u8; HEADER_ROOM], tag: u8, length: usize) -> Option<&[u8]> {
+    room[0] = tag;
+    let used = match length {
+        0..=191 => {
+            room[1] = length as u8;
+            2
+        }
+        192..=8383 => {
+            let length = length - 192;
+            room[1] = (length >> 8) as u8 + 192;
+            room[2] = length as u8;
+            3
+        }
+        _ => {
+            room[1] = 255;
+            room[2..].copy_from_slice(&u32::try_from(length).ok()?.to_be_bytes());
+            HEADER_ROOM
+        }
+    };
+    Some(&room[..used])
 }
 
 /// Where the content of a literal packet is. Changes nothing if there is none.
@@ -203,6 +286,11 @@ mod tests {
         frame(SEIPD, &sealed[body[0].clone()], piece)
     }
 
+    /// What rPGP decrypts `block` to, without the random prefix.
+    fn payload(key: &ContentKey, block: &[u8]) -> Vec<u8> {
+        key.decrypt_seipd(block).unwrap()
+    }
+
     fn noise(length: usize) -> Vec<u8> {
         let mut content = vec![0; length];
         StdRng::seed_from_u64(length as u64).fill_bytes(&mut content);
@@ -251,6 +339,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_sealed_block_is_the_one_that_rpgp_makes() {
+        let key = ContentKey::generate();
+        let raw = key.export().unwrap();
+        // Around each change in how a length is written, in both packets.
+        let sizes = (0..260)
+            .chain(8_300..8_400)
+            .chain([65_536, 300_000, 4 << 20]);
+        for size in sizes {
+            let content = noise(size);
+            let mut random = StdRng::seed_from_u64(7);
+            let aes = SymmetricKeyAlgorithm::AES256;
+            let block = super::seal(&mut random, aes, &raw, 1, &content).unwrap();
+            assert_eq!(block.capacity(), block.len(), "{size}");
+
+            let literal = literal(&content, "", None);
+            assert!(payload(&key, &block) == literal, "{size}");
+            // With the same random bytes for the prefix, the two are equal.
+            let mut random = StdRng::seed_from_u64(7);
+            let theirs = pgp::packet::SymEncryptedProtectedData::encrypt_seipdv1(
+                &mut random,
+                aes,
+                &raw,
+                &literal,
+            )
+            .unwrap();
+            let mut expected = Vec::new();
+            pgp::packet::PacketTrait::to_writer_with_header(&theirs, &mut expected).unwrap();
+            assert!(block == expected, "{size}");
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_sealed_here_is_left_to_rpgp() {
+        let mut rng = rand::rng();
+        let mut seal = |algorithm, key: &[u8]| super::seal(&mut rng, algorithm, key, 1, b"content");
+        assert!(seal(SymmetricKeyAlgorithm::AES256, &[1; 32]).is_some());
+        assert!(seal(SymmetricKeyAlgorithm::AES128, &[1; 16]).is_some());
+        assert!(seal(SymmetricKeyAlgorithm::AES256, &[1; 31]).is_none());
+        assert!(seal(SymmetricKeyAlgorithm::Twofish, &[1; 32]).is_none());
+    }
+
+    #[test]
+    fn two_blocks_of_the_same_content_differ() {
+        let key = ContentKey::generate();
+        let [a, b] = [(); 2].map(|()| key.encrypt_block(b"content").unwrap());
+        assert_ne!(a[10..], b[10..]);
     }
 
     #[test]

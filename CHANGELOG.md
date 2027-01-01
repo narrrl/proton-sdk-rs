@@ -9,6 +9,12 @@ This file starts after 0.9.2; earlier changes are in the git history.
 
 ## [Unreleased]
 
+### Changed
+
+- **Blocks are encrypted where they are built.** A block of 4 MiB took 16 MiB of fresh memory and
+  now takes 4. Uploads need about 12 % less processor time. What is sent is the same, and AEAD
+  blocks still go through rPGP.
+
 ## [0.20.0] — 2026-12-27
 
 ### Security
